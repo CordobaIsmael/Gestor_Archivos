@@ -46,7 +46,53 @@ def get_metrics_summary(
     users = db.query(Usuario).all()
     users_by_legajo = {u.legajo: u for u in users}
 
-    # Group by operator (usuario_legajo)
+    # Aggregate TODAY counts per operator
+    hoy_op_records = db.query(
+        Reparto.usuario_legajo,
+        Reparto.estado,
+        func.count(Reparto.id)
+    ).filter(
+        func.date(Reparto.fecha_procesamiento) == today
+    ).group_by(
+        Reparto.usuario_legajo,
+        Reparto.estado
+    ).all()
+
+    hoy_stats_by_legajo: Dict[str, Dict[str, int]] = {}
+    for leg, est, cnt in hoy_op_records:
+        leg_str = leg if leg else "S/A"
+        if leg_str not in hoy_stats_by_legajo:
+            hoy_stats_by_legajo[leg_str] = {"total": 0, "organizados": 0, "en_revision": 0}
+        hoy_stats_by_legajo[leg_str]["total"] += cnt
+        if est == 'ORGANIZADO':
+            hoy_stats_by_legajo[leg_str]["organizados"] += cnt
+        else:
+            hoy_stats_by_legajo[leg_str]["en_revision"] += cnt
+
+    # Aggregate THIS WEEK counts per operator
+    semana_op_records = db.query(
+        Reparto.usuario_legajo,
+        Reparto.estado,
+        func.count(Reparto.id)
+    ).filter(
+        func.date(Reparto.fecha_procesamiento) >= start_of_week
+    ).group_by(
+        Reparto.usuario_legajo,
+        Reparto.estado
+    ).all()
+
+    semana_stats_by_legajo: Dict[str, Dict[str, int]] = {}
+    for leg, est, cnt in semana_op_records:
+        leg_str = leg if leg else "S/A"
+        if leg_str not in semana_stats_by_legajo:
+            semana_stats_by_legajo[leg_str] = {"total": 0, "organizados": 0, "en_revision": 0}
+        semana_stats_by_legajo[leg_str]["total"] += cnt
+        if est == 'ORGANIZADO':
+            semana_stats_by_legajo[leg_str]["organizados"] += cnt
+        else:
+            semana_stats_by_legajo[leg_str]["en_revision"] += cnt
+
+    # Group by operator (usuario_legajo) for filtered period
     operators_data: Dict[str, Dict[str, Any]] = {}
     for r in all_repartos:
         leg = r.usuario_legajo if r.usuario_legajo else "S/A"
@@ -58,7 +104,15 @@ def get_metrics_summary(
                 "rol": u_obj.rol if u_obj else "OPERADOR",
                 "total_procesados": 0,
                 "organizados": 0,
-                "en_revision": 0
+                "en_revision": 0,
+                "hoy_procesados": 0,
+                "hoy_organizados": 0,
+                "hoy_en_revision": 0,
+                "semana_procesados": 0,
+                "semana_organizados": 0,
+                "semana_en_revision": 0,
+                "tasa_ocr_exito": 100.0,
+                "porcentaje_participacion": 0.0
             }
         operators_data[leg]["total_procesados"] += 1
         if r.estado == 'ORGANIZADO':
@@ -66,7 +120,7 @@ def get_metrics_summary(
         else:
             operators_data[leg]["en_revision"] += 1
 
-    # Include registered users even if they have 0 in this period
+    # Include registered users even if they have 0 in this filtered period
     for u in users:
         if u.legajo not in operators_data:
             operators_data[u.legajo] = {
@@ -76,8 +130,30 @@ def get_metrics_summary(
                 "total_procesados": 0,
                 "organizados": 0,
                 "en_revision": 0,
+                "hoy_procesados": 0,
+                "hoy_organizados": 0,
+                "hoy_en_revision": 0,
+                "semana_procesados": 0,
+                "semana_organizados": 0,
+                "semana_en_revision": 0,
+                "tasa_ocr_exito": 100.0,
                 "porcentaje_participacion": 0.0
             }
+
+    # Populate today and week counters for each operator
+    for leg, op_info in operators_data.items():
+        h_info = hoy_stats_by_legajo.get(leg, {"total": 0, "organizados": 0, "en_revision": 0})
+        s_info = semana_stats_by_legajo.get(leg, {"total": 0, "organizados": 0, "en_revision": 0})
+        op_info["hoy_procesados"] = h_info["total"]
+        op_info["hoy_organizados"] = h_info["organizados"]
+        op_info["hoy_en_revision"] = h_info["en_revision"]
+        op_info["semana_procesados"] = s_info["total"]
+        op_info["semana_organizados"] = s_info["organizados"]
+        op_info["semana_en_revision"] = s_info["en_revision"]
+        
+        tot_op = op_info["total_procesados"]
+        org_op = op_info["organizados"]
+        op_info["tasa_ocr_exito"] = round((org_op / tot_op * 100), 1) if tot_op > 0 else 100.0
 
     operadores_list = list(operators_data.values())
     for op in operadores_list:
@@ -136,6 +212,7 @@ def get_metrics_summary(
         "dias_activos": dias_activos,
         "promedio_diario": promedio_diario,
         "operadores": operadores_list,
+        "operadores_dict": {str(op["legajo"]): op for op in operadores_list},
         "evolucion_diaria": evolucion_diaria,
         "sucursales": sucursales_list,
         "empresas": empresas_list
@@ -145,7 +222,8 @@ def get_metrics_summary(
 def generate_metrics_pdf(
     metrics_data: Dict[str, Any],
     filter_label: str = "Histórico Total",
-    admin_name: str = "Administrador"
+    admin_name: str = "Administrador",
+    user_role: str = "Administrador"
 ) -> bytes:
     """Builds a high-quality PDF report with operational metrics and operator productivity."""
     buffer = io.BytesIO()
@@ -224,7 +302,7 @@ def generate_metrics_pdf(
     meta_data = [
         [
             Paragraph(f"<b>Fecha de Emisión:</b> {now_str}", cell_regular),
-            Paragraph(f"<b>Generado por:</b> {admin_name} (Administrador)", cell_regular)
+            Paragraph(f"<b>Generado por:</b> {admin_name} ({user_role})", cell_regular)
         ],
         [
             Paragraph(f"<b>Período Filtrado:</b> {filter_label}", cell_regular),
@@ -549,7 +627,8 @@ def get_missing_repartos_analysis(
 
 def generate_missing_repartos_pdf(
     data: Dict[str, Any],
-    admin_name: str = "Administrador"
+    admin_name: str = "Administrador",
+    user_role: str = "Admin"
 ) -> bytes:
     """Builds an official multi-page PDF report listing missing delivery numbers and gap ranges."""
     buffer = io.BytesIO()
@@ -636,7 +715,7 @@ def generate_missing_repartos_pdf(
         ],
         [
             Paragraph(f"<b>Rango Evaluado:</b> #{min_val} hasta #{max_val}", cell_regular),
-            Paragraph(f"<b>Generado por:</b> {admin_name} (Admin)", cell_regular)
+            Paragraph(f"<b>Generado por:</b> {admin_name} ({user_role})", cell_regular)
         ]
     ]
     meta_table = Table(meta_data, colWidths=[270, 270])

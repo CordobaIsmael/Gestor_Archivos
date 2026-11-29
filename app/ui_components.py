@@ -830,11 +830,22 @@ def render_metrics_tab(current_user: dict, api_url: str):
     )
 
 
-    st.markdown("### 📊 Rendimiento de Producción y Productividad de Operadores")
-    st.markdown(
-        "Panel exclusivo para **Administradores**. Supervisión en tiempo real del desempeño del OCR, "
-        "volumen de digitalización diario y rendimiento individual de los puestos de escáner."
-    )
+    is_admin = bool(current_user and current_user.get("rol") == "ADMIN")
+    user_name = current_user.get("nombre", "Administrador" if is_admin else "Operador")
+    user_role_label = "Administrador" if is_admin else "Operador"
+
+    if is_admin:
+        st.markdown("### 📊 Rendimiento de Producción y Productividad de Operadores")
+        st.markdown(
+            "Panel exclusivo para **Administradores**. Supervisión en tiempo real del desempeño del OCR, "
+            "volumen de digitalización diario, auditoría de correlatividad y rendimiento individual de los puestos de escáner."
+        )
+    else:
+        st.markdown("### 📊 Métricas Operativas y Control de Repartos Faltantes")
+        st.markdown(
+            f"Bienvenido/a **{user_name}**. Supervisión en tiempo real del avance de digitalización "
+            "y auditoría de números de repartos faltantes por sucursal."
+        )
 
     # 1. Filter bar & PDF export button
     c_filt, c_custom1, c_custom2, c_btn = st.columns([2, 1.2, 1.2, 1.6])
@@ -890,7 +901,8 @@ def render_metrics_tab(current_user: dict, api_url: str):
         pdf_bytes = generate_metrics_pdf(
             m_data, 
             filter_label=label_filt,
-            admin_name=current_user.get("nombre", "Administrador")
+            admin_name=user_name,
+            user_role=user_role_label
         )
         st.download_button(
             label="📥 Exportar PDF",
@@ -901,6 +913,88 @@ def render_metrics_tab(current_user: dict, api_url: str):
             type="primary",
             help="Descargar informe oficial de gestión en formato PDF para presentación o auditoría."
         )
+
+    # ---------------- RESUMEN PERSONAL DEL OPERADOR (HOY Y SEMANA) ----------------
+    user_legajo = str(current_user.get("legajo", ""))
+    ops_dict = m_data.get("operadores_dict", {})
+    my_op_stats = ops_dict.get(user_legajo) or next(
+        (op for op in m_data.get("operadores", []) if str(op.get("legajo")) == user_legajo),
+        None
+    )
+
+    if my_op_stats:
+        hoy_p = my_op_stats.get("hoy_procesados", 0)
+        hoy_org = my_op_stats.get("hoy_organizados", 0)
+        hoy_rev = my_op_stats.get("hoy_en_revision", 0)
+        sem_p = my_op_stats.get("semana_procesados", 0)
+        sem_org = my_op_stats.get("semana_organizados", 0)
+        sem_rev = my_op_stats.get("semana_en_revision", 0)
+        tot_p = my_op_stats.get("total_procesados", 0)
+        tot_org = my_op_stats.get("organizados", 0)
+        tot_rev = my_op_stats.get("en_revision", 0)
+        tasa_op = my_op_stats.get("tasa_ocr_exito", 100.0)
+        part_pct = my_op_stats.get("porcentaje_participacion", 0.0)
+
+        st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
+        with st.container(border=True):
+            c_header1, c_header2 = st.columns([3, 1.2])
+            with c_header1:
+                st.markdown(f"#### 👤 Mi Rendimiento Individual — {user_name} (`Legajo {user_legajo}`)")
+                st.caption("Resumen personal de tus repartos procesados en el día de hoy y acumulados en la semana en curso.")
+            with c_header2:
+                st.markdown(
+                    f"<div style='text-align: right; padding-top: 5px;'>"
+                    f"<span style='background: #1e293b; color: #94a3b8; border: 1px solid #334155; padding: 4px 10px; border-radius: 6px; font-weight: bold; font-size: 0.85rem;'>"
+                    f"🏷️ Rol: {user_role_label}</span></div>",
+                    unsafe_allow_html=True
+                )
+
+            col_u1, col_u2, col_u3, col_u4 = st.columns(4)
+            with col_u1:
+                st.markdown(
+                    f"""
+                    <div class="stat-card info">
+                        <div class="stat-value" style="color: #06b6d4;">{hoy_p:,}</div>
+                        <div class="stat-label">Mis Repartos Hoy</div>
+                    </div>
+                    """, 
+                    unsafe_allow_html=True
+                )
+                st.caption(f"✓ **{hoy_org}** org. &nbsp;|&nbsp; ⚠️ **{hoy_rev}** rev.")
+            with col_u2:
+                st.markdown(
+                    f"""
+                    <div class="stat-card purple">
+                        <div class="stat-value" style="color: #a855f7;">{sem_p:,}</div>
+                        <div class="stat-label">Mis Repartos Esta Semana</div>
+                    </div>
+                    """, 
+                    unsafe_allow_html=True
+                )
+                st.caption(f"✓ **{sem_org}** org. &nbsp;|&nbsp; ⚠️ **{sem_rev}** rev.")
+            with col_u3:
+                st.markdown(
+                    f"""
+                    <div class="stat-card primary">
+                        <div class="stat-value" style="color: #3b82f6;">{tot_p:,}</div>
+                        <div class="stat-label">Mi Total Histórico</div>
+                    </div>
+                    """, 
+                    unsafe_allow_html=True
+                )
+                st.caption(f"✓ **{tot_org}** org. &nbsp;|&nbsp; ⚠️ **{tot_rev}** rev.")
+            with col_u4:
+                eff_color = "#10b981" if tasa_op >= 90 else ("#f59e0b" if tasa_op >= 75 else "#ef4444")
+                st.markdown(
+                    f"""
+                    <div class="stat-card organized">
+                        <div class="stat-value" style="color: {eff_color};">{tasa_op}%</div>
+                        <div class="stat-label">Mi Efectividad OCR</div>
+                    </div>
+                    """, 
+                    unsafe_allow_html=True
+                )
+                st.caption(f"🌟 **{part_pct}%** del total del equipo")
 
     st.markdown("---")
 
@@ -981,50 +1075,7 @@ def render_metrics_tab(current_user: dict, api_url: str):
         else:
             st.info("No hay datos de evolución para el período seleccionado.")
 
-    st.markdown("---")
-
-    # ---------------- PUNTO 2: PRODUCTIVIDAD POR OPERADOR ----------------
-    st.markdown("#### 2. 👤 Rendimiento y Productividad por Operador")
-    st.markdown("Monitorea el caudal de trabajo procesado por cada miembro del equipo y su porcentaje de aporte a la digitalización.")
-
-    operadores = m_data.get("operadores", [])
-    if not operadores:
-        st.info("No hay datos de operadores registrados para este período.")
-    else:
-        c_op_chart, c_op_table = st.columns([1.2, 1.8])
-        
-        # Chart
-        with c_op_chart:
-            with st.container(border=True):
-                st.markdown("##### 🏆 Caudal por Operador")
-                df_ops = pd.DataFrame(operadores)
-                df_ops["Operador"] = df_ops["nombre"] + " (" + df_ops["legajo"] + ")"
-                df_ops_chart = df_ops.set_index("Operador")[["total_procesados"]].rename(columns={"total_procesados": "Repartos Digitalizados"})
-                st.bar_chart(df_ops_chart, color="#6366f1", use_container_width=True)
-
-        # Table
-        with c_op_table:
-            with st.container(border=True):
-                st.markdown("##### 📋 Desglose Detallado de Personal")
-                
-                for idx, op in enumerate(operadores):
-                    medal = "🥇 " if idx == 0 and op['total_procesados'] > 0 else ("🥈 " if idx == 1 and op['total_procesados'] > 0 else "👤 ")
-                    c_l1, c_l2, c_l3 = st.columns([3, 2, 2])
-                    with c_l1:
-                        st.markdown(f"**{medal}{op['nombre']}** (`Legajo {op['legajo']}`)")
-                        st.caption(f"Rol: `{op['rol']}`")
-                    with c_l2:
-                        st.markdown(f"📁 **{op['total_procesados']}** procesados")
-                        st.caption(f"✓ {op['organizados']} org. | ⚠️ {op['en_revision']} rev.")
-                    with c_l3:
-                        pct = op.get('porcentaje_participacion', 0.0)
-                        st.markdown(f"**{pct}%** del total")
-                        st.progress(min(pct / 100.0, 1.0))
-                    if idx < len(operadores) - 1:
-                        st.markdown("<hr style='margin: 6px 0; border: 0.5px solid #334155;'>", unsafe_allow_html=True)
-
-    # ---------------- CONTEXTO LOGÍSTICO OPCIONAL ----------------
-    st.markdown("<br>", unsafe_allow_html=True)
+    # Contexto logístico: Distribución por Sucursal y Empresa
     with st.expander("🏢 Distribución de Volumen por Sucursal y Empresa (Contexto Logístico)", expanded=False):
         c_suc, c_emp = st.columns(2)
         with c_suc:
@@ -1044,9 +1095,52 @@ def render_metrics_tab(current_user: dict, api_url: str):
             else:
                 st.caption("Sin datos.")
 
-    # ---------------- PUNTO 3: AUDITORÍA DE REPARTOS FALTANTES ----------------
+    # ---------------- PUNTO 2: PRODUCTIVIDAD POR OPERADOR (ADMIN ONLY) ----------------
+    if is_admin:
+        st.markdown("---")
+        st.markdown("#### 2. 👤 Rendimiento y Productividad por Operador")
+        st.markdown("Monitorea el caudal de trabajo procesado por cada miembro del equipo y su porcentaje de aporte a la digitalización.")
+
+        operadores = m_data.get("operadores", [])
+        if not operadores:
+            st.info("No hay datos de operadores registrados para este período.")
+        else:
+            c_op_chart, c_op_table = st.columns([1.2, 1.8])
+            
+            # Chart
+            with c_op_chart:
+                with st.container(border=True):
+                    st.markdown("##### 🏆 Caudal por Operador")
+                    df_ops = pd.DataFrame(operadores)
+                    df_ops["Operador"] = df_ops["nombre"] + " (" + df_ops["legajo"] + ")"
+                    df_ops_chart = df_ops.set_index("Operador")[["total_procesados"]].rename(columns={"total_procesados": "Repartos Digitalizados"})
+                    st.bar_chart(df_ops_chart, color="#6366f1", use_container_width=True)
+
+            # Table
+            with c_op_table:
+                with st.container(border=True):
+                    st.markdown("##### 📋 Desglose Detallado de Personal (Hoy y Semana)")
+                    
+                    for idx, op in enumerate(operadores):
+                        medal = "🥇 " if idx == 0 and op['total_procesados'] > 0 else ("🥈 " if idx == 1 and op['total_procesados'] > 0 else "👤 ")
+                        c_l1, c_l2, c_l3 = st.columns([2.5, 2.3, 1.6])
+                        with c_l1:
+                            st.markdown(f"**{medal}{op['nombre']}** (`Legajo {op['legajo']}`)")
+                            st.caption(f"Rol: `{op['rol']}` &nbsp;|&nbsp; 📁 Total: **{op['total_procesados']}**")
+                        with c_l2:
+                            st.markdown(f"📅 **Hoy:** **{op.get('hoy_procesados', 0)}** (✓{op.get('hoy_organizados', 0)}|⚠️{op.get('hoy_en_revision', 0)})")
+                            st.caption(f"🗓️ **Semana:** **{op.get('semana_procesados', 0)}** (✓{op.get('semana_organizados', 0)}|⚠️{op.get('semana_en_revision', 0)})")
+                        with c_l3:
+                            pct = op.get('porcentaje_participacion', 0.0)
+                            st.markdown(f"**{pct}%** del total")
+                            st.progress(min(pct / 100.0, 1.0))
+                        if idx < len(operadores) - 1:
+                            st.markdown("<hr style='margin: 6px 0; border: 0.5px solid #334155;'>", unsafe_allow_html=True)
+
+    # ---------------- AUDITORÍA DE REPARTOS FALTANTES ----------------
     st.markdown("---")
-    st.markdown("#### 3. 🔍 Auditoría de Repartos Faltantes (Control de Correlatividad)")
+    sec_num_falt = "3." if is_admin else "2."
+    st.markdown(f"#### {sec_num_falt} 🔍 Auditoría de Repartos Faltantes (Control de Correlatividad)")
     st.markdown(
         "Detecta qué repartos faltan digitalizar analizando el intervalo entre el número de reparto "
         "**más bajo** y el **más alto** registrado en cada sucursal de forma 100% independiente."
@@ -1121,7 +1215,8 @@ def render_metrics_tab(current_user: dict, api_url: str):
                 st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
                 pdf_falt_bytes = generate_missing_repartos_pdf(
                     falt_data,
-                    admin_name=current_user.get("nombre", "Administrador")
+                    admin_name=user_name,
+                    user_role=user_role_label
                 )
                 st.download_button(
                     label=f"📥 Exportar Faltantes PDF ({selected_suc_code})",
@@ -1254,155 +1349,156 @@ def render_metrics_tab(current_user: dict, api_url: str):
                     if len(filtered_nums) > 300:
                         st.caption(f"Mostrando 300 de {len(filtered_nums)} números coincidentes.")
 
-    # ---------------- PUNTO 4: AUDITORÍA MANUAL DE INTEGRIDAD (DISCO VS BD) ----------------
-    st.markdown("---")
-    st.markdown("#### 4. 🛡️ Auditoría de Integridad: Almacenamiento Físico vs. Base de Datos")
-    st.markdown(
-        "Ejecuta un control cruzado manual para comparar cada registro de la base de datos contra el almacenamiento físico en disco. "
-        "Permite auditar los repartos del **último año** (365 días) o el **histórico completo** para detectar carpetas faltantes o vacías."
-    )
+    # ---------------- PUNTO 4: AUDITORÍA MANUAL DE INTEGRIDAD (DISCO VS BD) (ADMIN ONLY) ----------------
+    if is_admin:
+        st.markdown("---")
+        st.markdown("#### 4. 🛡️ Auditoría de Integridad: Almacenamiento Físico vs. Base de Datos")
+        st.markdown(
+            "Ejecuta un control cruzado manual para comparar cada registro de la base de datos contra el almacenamiento físico en disco. "
+            "Permite auditar los repartos del **último año** (365 días) o el **histórico completo** para detectar carpetas faltantes o vacías."
+        )
 
-    c_audit_btn1, c_audit_btn2, c_audit_pdf = st.columns([1.3, 1.4, 1.8])
-    with c_audit_btn1:
-        btn_audit_year = st.button("📅 Auditoría (Último Año)", use_container_width=True, key="btn_run_integrity_audit_year", help="Auditar integridad física de repartos desde hace 1 año hasta la fecha.")
-    with c_audit_btn2:
-        btn_audit_total = st.button("🚀 Auditoría Total (Histórico)", type="primary", use_container_width=True, key="btn_run_integrity_audit_total", help="Auditar integridad física de todos los repartos registrados históricamente.")
+        c_audit_btn1, c_audit_btn2, c_audit_pdf = st.columns([1.3, 1.4, 1.8])
+        with c_audit_btn1:
+            btn_audit_year = st.button("📅 Auditoría (Último Año)", use_container_width=True, key="btn_run_integrity_audit_year", help="Auditar integridad física de repartos desde hace 1 año hasta la fecha.")
+        with c_audit_btn2:
+            btn_audit_total = st.button("🚀 Auditoría Total (Histórico)", type="primary", use_container_width=True, key="btn_run_integrity_audit_total", help="Auditar integridad física de todos los repartos registrados históricamente.")
 
-    if btn_audit_year:
-        with st.spinner("Auditando integridad física y base de datos (Último Año - 365 días)..."):
-            try:
-                r_aud = requests.post(f"{api_url}/api/metrics/audit/run", params={"dias_atras": 365}, timeout=90)
-                if r_aud.status_code == 200:
-                    st.session_state["audit_results"] = r_aud.json()
-                    st.session_state["audit_scope_label"] = "ultimo_ano"
-                    st.toast("Auditoría del último año completada con éxito.")
-                else:
-                    st.error(f"Error al ejecutar auditoría: {r_aud.text}")
-            except Exception as ex_a:
-                st.error(f"Error de conexión con el backend: {ex_a}")
+        if btn_audit_year:
+            with st.spinner("Auditando integridad física y base de datos (Último Año - 365 días)..."):
+                try:
+                    r_aud = requests.post(f"{api_url}/api/metrics/audit/run", params={"dias_atras": 365}, timeout=90)
+                    if r_aud.status_code == 200:
+                        st.session_state["audit_results"] = r_aud.json()
+                        st.session_state["audit_scope_label"] = "ultimo_ano"
+                        st.toast("Auditoría del último año completada con éxito.")
+                    else:
+                        st.error(f"Error al ejecutar auditoría: {r_aud.text}")
+                except Exception as ex_a:
+                    st.error(f"Error de conexión con el backend: {ex_a}")
 
-    if btn_audit_total:
-        with st.spinner("Auditando integridad física y base de datos (Histórico Completo)..."):
-            try:
-                r_aud = requests.post(f"{api_url}/api/metrics/audit/run", timeout=90)
-                if r_aud.status_code == 200:
-                    st.session_state["audit_results"] = r_aud.json()
-                    st.session_state["audit_scope_label"] = "historico_completo"
-                    st.toast("Auditoría histórica completa completada con éxito.")
-                else:
-                    st.error(f"Error al ejecutar auditoría: {r_aud.text}")
-            except Exception as ex_a:
-                st.error(f"Error de conexión con el backend: {ex_a}")
+        if btn_audit_total:
+            with st.spinner("Auditando integridad física y base de datos (Histórico Completo)..."):
+                try:
+                    r_aud = requests.post(f"{api_url}/api/metrics/audit/run", timeout=90)
+                    if r_aud.status_code == 200:
+                        st.session_state["audit_results"] = r_aud.json()
+                        st.session_state["audit_scope_label"] = "historico_completo"
+                        st.toast("Auditoría histórica completa completada con éxito.")
+                    else:
+                        st.error(f"Error al ejecutar auditoría: {r_aud.text}")
+                except Exception as ex_a:
+                    st.error(f"Error de conexión con el backend: {ex_a}")
 
-    audit_res = st.session_state.get("audit_results")
-    if audit_res:
-        with c_audit_pdf:
-            pdf_aud_bytes = generate_audit_report_pdf(
-                audit_res,
-                admin_name=current_user.get("nombre", "Administrador")
-            )
-            scope_prefix = st.session_state.get("audit_scope_label", "auditoria")
-            st.download_button(
-                label="📥 Descargar Informe en PDF",
-                data=pdf_aud_bytes,
-                file_name=f"auditoria_integridad_{scope_prefix}_{today.strftime('%Y%m%d')}.pdf",
-                mime="application/pdf",
-                use_container_width=True,
-                type="primary",
-                help="Descargar el informe oficial en PDF detallando todas las irregularidades encontradas."
-            )
-
-        # Status alert
-        tot_irregs = audit_res.get("total_irregularidades", 0)
-        periodo_txt = audit_res.get('desde', 'Histórico Completo')
-        if periodo_txt != 'Histórico Completo' and audit_res.get('hasta'):
-            periodo_txt = f"{periodo_txt} al {audit_res.get('hasta')}"
-
-        if tot_irregs == 0:
-            st.success(
-                f"✅ **¡Auditoría 100% Exitosa!** Se evaluaron **{audit_res['total_evaluados']:,}** repartos ({periodo_txt}) "
-                f"y todos cuentan con sus archivos físicos en disco."
-            )
-        else:
-            st.warning(
-                f"⚠️ **Auditoría completada:** Se detectaron **{tot_irregs:,} irregularidades** en los {audit_res['total_evaluados']:,} "
-                f"repartos evaluados ({periodo_txt})."
-            )
-
-        if audit_res.get("unidades_estado"):
-            st.caption(f"💾 **Estado de unidades:** {audit_res['unidades_estado']}")
-
-
-        # KPI cards
-        c_a1, c_a2, c_a3, c_a4 = st.columns(4)
-        with c_a1:
-            st.markdown(
-                f"""
-                <div class="stat-card primary">
-                    <div class="stat-value" style="color: #3b82f6;">{audit_res['total_evaluados']:,}</div>
-                    <div class="stat-label">Evaluados en BD</div>
-                </div>
-                """, 
-                unsafe_allow_html=True
-            )
-        with c_a2:
-            st.markdown(
-                f"""
-                <div class="stat-card organized">
-                    <div class="stat-value" style="color: #10b981;">{audit_res['verificados_ok']:,}</div>
-                    <div class="stat-label">Verificados en Disco</div>
-                </div>
-                """, 
-                unsafe_allow_html=True
-            )
-        with c_a3:
-            color_irr = "#ef4444" if tot_irregs > 0 else "#10b981"
-            st.markdown(
-                f"""
-                <div class="stat-card revision">
-                    <div class="stat-value" style="color: {color_irr};">{tot_irregs:,}</div>
-                    <div class="stat-label">Irregularidades</div>
-                </div>
-                """, 
-                unsafe_allow_html=True
-            )
-        with c_a4:
-            st.markdown(
-                f"""
-                <div class="stat-card purple">
-                    <div class="stat-value" style="color: #8b5cf6;">{audit_res['tasa_integridad']}%</div>
-                    <div class="stat-label">Integridad Física</div>
-                </div>
-                """, 
-                unsafe_allow_html=True
-            )
-
-        # Table of irregularities
-        irreg_list = audit_res.get("irregularidades", [])
-        if irreg_list:
-            st.markdown("<br>", unsafe_allow_html=True)
-            with st.container(border=True):
-                st.markdown(f"##### ⚠️ Listado de Irregularidades ({len(irreg_list):,})")
-                
-                df_irr = pd.DataFrame(irreg_list)
-                df_irr["Tipo"] = df_irr["tipo"].apply(
-                    lambda t: "❌ Faltante en Disco" if t == "FALTANTE_EN_DISCO" else ("⚠️ Carpeta Vacía (0 PDFs)" if t == "CARPETA_VACIA" else t)
+        audit_res = st.session_state.get("audit_results")
+        if audit_res:
+            with c_audit_pdf:
+                pdf_aud_bytes = generate_audit_report_pdf(
+                    audit_res,
+                    admin_name=user_name
                 )
-                df_irr["Reparto"] = df_irr["reparto"].apply(lambda r: f"#{r}")
-                df_irr = df_irr.rename(columns={
-                    "reparto": "Código",
-                    "fecha": "Fecha Reparto",
-                    "descripcion": "Descripción del Problema",
-                    "ruta_esperada": "Ruta Esperada"
-                })
-                df_irr.index = df_irr.index + 1
-                df_irr.index.name = "N°"
-                
-                st.dataframe(
-                    df_irr[["Código", "Fecha Reparto", "Tipo", "Descripción del Problema", "Ruta Esperada"]],
+                scope_prefix = st.session_state.get("audit_scope_label", "auditoria")
+                st.download_button(
+                    label="📥 Descargar Informe en PDF",
+                    data=pdf_aud_bytes,
+                    file_name=f"auditoria_integridad_{scope_prefix}_{today.strftime('%Y%m%d')}.pdf",
+                    mime="application/pdf",
                     use_container_width=True,
-                    height=350
+                    type="primary",
+                    help="Descargar el informe oficial en PDF detallando todas las irregularidades encontradas."
                 )
+
+            # Status alert
+            tot_irregs = audit_res.get("total_irregularidades", 0)
+            periodo_txt = audit_res.get('desde', 'Histórico Completo')
+            if periodo_txt != 'Histórico Completo' and audit_res.get('hasta'):
+                periodo_txt = f"{periodo_txt} al {audit_res.get('hasta')}"
+
+            if tot_irregs == 0:
+                st.success(
+                    f"✅ **¡Auditoría 100% Exitosa!** Se evaluaron **{audit_res['total_evaluados']:,}** repartos ({periodo_txt}) "
+                    f"y todos cuentan con sus archivos físicos en disco."
+                )
+            else:
+                st.warning(
+                    f"⚠️ **Auditoría completada:** Se detectaron **{tot_irregs:,} irregularidades** en los {audit_res['total_evaluados']:,} "
+                    f"repartos evaluados ({periodo_txt})."
+                )
+
+            if audit_res.get("unidades_estado"):
+                st.caption(f"💾 **Estado de unidades:** {audit_res['unidades_estado']}")
+
+
+            # KPI cards
+            c_a1, c_a2, c_a3, c_a4 = st.columns(4)
+            with c_a1:
+                st.markdown(
+                    f"""
+                    <div class="stat-card primary">
+                        <div class="stat-value" style="color: #3b82f6;">{audit_res['total_evaluados']:,}</div>
+                        <div class="stat-label">Evaluados en BD</div>
+                    </div>
+                    """, 
+                    unsafe_allow_html=True
+                )
+            with c_a2:
+                st.markdown(
+                    f"""
+                    <div class="stat-card organized">
+                        <div class="stat-value" style="color: #10b981;">{audit_res['verificados_ok']:,}</div>
+                        <div class="stat-label">Verificados en Disco</div>
+                    </div>
+                    """, 
+                    unsafe_allow_html=True
+                )
+            with c_a3:
+                color_irr = "#ef4444" if tot_irregs > 0 else "#10b981"
+                st.markdown(
+                    f"""
+                    <div class="stat-card revision">
+                        <div class="stat-value" style="color: {color_irr};">{tot_irregs:,}</div>
+                        <div class="stat-label">Irregularidades</div>
+                    </div>
+                    """, 
+                    unsafe_allow_html=True
+                )
+            with c_a4:
+                st.markdown(
+                    f"""
+                    <div class="stat-card purple">
+                        <div class="stat-value" style="color: #8b5cf6;">{audit_res['tasa_integridad']}%</div>
+                        <div class="stat-label">Integridad Física</div>
+                    </div>
+                    """, 
+                    unsafe_allow_html=True
+                )
+
+            # Table of irregularities
+            irreg_list = audit_res.get("irregularidades", [])
+            if irreg_list:
+                st.markdown("<br>", unsafe_allow_html=True)
+                with st.container(border=True):
+                    st.markdown(f"##### ⚠️ Listado de Irregularidades ({len(irreg_list):,})")
+                    
+                    df_irr = pd.DataFrame(irreg_list)
+                    df_irr["Tipo"] = df_irr["tipo"].apply(
+                        lambda t: "❌ Faltante en Disco" if t == "FALTANTE_EN_DISCO" else ("⚠️ Carpeta Vacía (0 PDFs)" if t == "CARPETA_VACIA" else t)
+                    )
+                    df_irr["Reparto"] = df_irr["reparto"].apply(lambda r: f"#{r}")
+                    df_irr = df_irr.rename(columns={
+                        "reparto": "Código",
+                        "fecha": "Fecha Reparto",
+                        "descripcion": "Descripción del Problema",
+                        "ruta_esperada": "Ruta Esperada"
+                    })
+                    df_irr.index = df_irr.index + 1
+                    df_irr.index.name = "N°"
+                    
+                    st.dataframe(
+                        df_irr[["Código", "Fecha Reparto", "Tipo", "Descripción del Problema", "Ruta Esperada"]],
+                        use_container_width=True,
+                        height=350
+                    )
 
 
 

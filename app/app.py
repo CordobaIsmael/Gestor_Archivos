@@ -266,10 +266,11 @@ if is_admin:
         "👥 Gestión de Operadores"
     ])
 else:
-    tab_revision, tab_search, tab_organizados = st.tabs([
+    tab_revision, tab_search, tab_organizados, tab_metricas = st.tabs([
         f"⚠️ En Revisión ({len(mis_revisiones)})", 
         "🔍 Buscar Reparto",
-        f"✓ Organizados ({len(organizados)})"
+        f"✓ Organizados ({len(organizados)})",
+        "📊 Métricas & Faltantes"
     ])
 
 with tab_revision:
@@ -725,11 +726,12 @@ with tab_organizados:
                     except Exception as e_f:
                         st.error(f"Error al listar PDFs: {e_f}")
 
-# ----------------- ADMIN METRICS & OPERATOR MANAGEMENT TABS -----------------
-if is_admin:
-    with tab_metricas:
-        render_metrics_tab(current_user, API_URL)
+# ----------------- METRICS & AUDIT TAB (ADMIN & OPERATOR) -----------------
+with tab_metricas:
+    render_metrics_tab(current_user, API_URL)
 
+# ----------------- OPERATOR MANAGEMENT TAB (ADMIN ONLY) -----------------
+if is_admin:
     with tab_operadores:
         st.markdown("### 👥 Administración de Operadores de Escáner")
         st.markdown("Administra los usuarios autorizados para operar los puestos de digitalización y monitorea su productividad.")
