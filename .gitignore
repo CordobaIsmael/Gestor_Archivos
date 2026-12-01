@@ -37,3 +37,4 @@ user_config.json
 Deteniendo
 scratch/
 *.zip
+*.log

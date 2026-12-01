@@ -1,9 +1,23 @@
+import re
 import shutil
 from pathlib import Path
 import os
 from datetime import date
-from typing import Optional
+from typing import Optional, List
 from config.settings import settings
+
+def normalize_unc_path(path_str: str) -> str:
+    r"""
+    Normalizes slashes and repairs malformed UNC paths that lost a leading backslash
+    (e.g. '\192.168.0.99\ad_interprovincial_red\...' -> '\\192.168.0.99\ad_interprovincial_red\...').
+    """
+    if not path_str:
+        return path_str
+    p = path_str.strip().replace("/", "\\")
+    # If it starts with a single backslash followed by an IPv4 address, restore the missing '\'
+    if re.match(r"^\\(?!\\)\d{1,3}(?:\.\d{1,3}){3}\\", p):
+        p = "\\" + p
+    return p
 
 SUCURSAL_NAMES = {
     "MP": "MAR_DEL_PLATA",
@@ -155,8 +169,8 @@ def get_mirror_path(path_str: str) -> str:
     if not path_str:
         return path_str
         
-    p_norm = path_str.replace("/", "\\")
-    p_upper = p_norm.upper().strip()
+    p_norm = normalize_unc_path(path_str)
+    p_upper = p_norm.upper()
     
     # Interprovincial mirror in Q:\
     for prefix in [r"\\192.168.0.99\AD_INTERPROVINCIAL_RED", r"\\192.168.0.99\AD_INTERPROVINCIAL", r"A:\AD_INTERPROVINCIAL", r"Q:\AD_INTERPROVINCIAL"]:
@@ -178,7 +192,7 @@ def get_mirror_path(path_str: str) -> str:
     if p_upper.startswith("Q:") or p_upper.startswith("O:"):
         return p_norm
 
-    return path_str
+    return p_norm
 
 
 def get_network_unc_path(path_str: str, server_ip: str = None) -> str:
@@ -190,7 +204,7 @@ def get_network_unc_path(path_str: str, server_ip: str = None) -> str:
     if not path_str:
         return path_str
         
-    p_norm = path_str.replace("/", "\\")
+    p_norm = normalize_unc_path(path_str)
     p_upper = p_norm.upper()
     
     # If it is already a network share path, return directly
@@ -231,8 +245,8 @@ def get_local_server_path(path_str: str) -> str:
     """
     if not path_str:
         return path_str
-    p_norm = path_str.replace("/", "\\")
-    p_upper = p_norm.upper().strip()
+    p_norm = normalize_unc_path(path_str)
+    p_upper = p_norm.upper()
     
     # Interprovincial
     for prefix in [r"\\192.168.0.99\AD_INTERPROVINCIAL_RED", r"\\192.168.0.99\AD_INTERPROVINCIAL", r"Q:\AD_INTERPROVINCIAL", r"Q:"]:
@@ -255,6 +269,53 @@ def get_local_server_path(path_str: str) -> str:
     return p_norm
 
 
+def get_candidate_folder_paths(folder_str: str, estado: str = "ORGANIZADO") -> List[Path]:
+    r"""
+    Builds an ordered, deduplicated list of candidate physical paths to check for a reparto:
+    1. Mirror path (Q:\ or O:\)
+    2. Given physical path (normalized)
+    3. Network UNC path (\\192.168.0.99\ad_*_red\...) and alternate share (\\192.168.0.99\AD_*\...)
+    4. Local server drive path (A:\...)
+    """
+    if not folder_str:
+        return []
+
+    norm = normalize_unc_path(folder_str)
+    seen = set()
+    candidates: List[Path] = []
+
+    def add_cand(p_str: Optional[str]):
+        if not p_str:
+            return
+        cleaned = normalize_unc_path(p_str)
+        key = cleaned.upper()
+        if key not in seen:
+            seen.add(key)
+            candidates.append(Path(cleaned))
+
+    if estado == "ORGANIZADO":
+        add_cand(get_mirror_path(norm))
+
+    add_cand(norm)
+    unc = get_network_unc_path(norm)
+    add_cand(unc)
+
+    # Alternate UNC share name without '_red' suffix (in case a terminal uses the non-_red share)
+    if unc:
+        unc_upper = unc.upper()
+        if r"\AD_INTERPROVINCIAL_RED" in unc_upper:
+            idx = unc_upper.find(r"\AD_INTERPROVINCIAL_RED")
+            alt = unc[:idx] + r"\AD_INTERPROVINCIAL" + unc[idx + len(r"\AD_INTERPROVINCIAL_RED"):]
+            add_cand(alt)
+        elif r"\AD_OTAPEYA_RED" in unc_upper:
+            idx = unc_upper.find(r"\AD_OTAPEYA_RED")
+            alt = unc[:idx] + r"\AD_OTAPEYA" + unc[idx + len(r"\AD_OTAPEYA_RED"):]
+            add_cand(alt)
+
+    add_cand(get_local_server_path(norm))
+    return candidates
+
+
 def resolve_accessible_folder(folder_str: str, estado: str = "ORGANIZADO") -> Optional[Path]:
     r"""
     Finds the first physically accessible directory for a reparto across:
@@ -263,26 +324,7 @@ def resolve_accessible_folder(folder_str: str, estado: str = "ORGANIZADO") -> Op
     3. Network UNC path (\\192.168.0.99\...)
     4. Local server drive path (A:\...)
     """
-    if not folder_str:
-        return None
-        
-    candidates = []
-    if estado == "ORGANIZADO":
-        mirror = get_mirror_path(folder_str)
-        if mirror and mirror != folder_str:
-            candidates.append(Path(mirror))
-            
-    candidates.append(Path(folder_str))
-    
-    unc = get_network_unc_path(folder_str)
-    if unc and unc != folder_str:
-        candidates.append(Path(unc))
-        
-    local = get_local_server_path(folder_str)
-    if local and local != folder_str:
-        candidates.append(Path(local))
-        
-    for cand in candidates:
+    for cand in get_candidate_folder_paths(folder_str, estado):
         try:
             if cand.exists() and cand.is_dir():
                 return cand

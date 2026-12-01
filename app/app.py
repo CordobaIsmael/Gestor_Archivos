@@ -661,15 +661,14 @@ with tab_organizados:
                             f"👤 **Operador:** `{reparto_sel.get('usuario_legajo') or 'S/A'}`",
                             unsafe_allow_html=True
                         )
-                        st.markdown(f"**Ruta Consulta (Espejo):** `{reparto_sel.get('ruta_espejo') or reparto_sel['ruta_nueva']}`")
+                        ruta_sel_disp = reparto_sel.get('ruta_espejo') or reparto_sel['ruta_nueva'] or reparto_sel['ruta_original']
+                        st.markdown(f"**Ruta Consulta (Espejo):** `{ruta_sel_disp}`")
                         if reparto_sel.get("guias_faltantes"):
                             st.markdown(f"⚠️ **Guías Faltantes:** `{reparto_sel['guias_faltantes'].replace(',', ', ')}`")
                         if reparto_sel.get("guias_sin_firma"):
                             st.markdown(f"✍️ **Guías Sin Firma:** `{reparto_sel['guias_sin_firma'].replace(',', ', ')}`")
                         if reparto_sel.get("guias_no_entregadas"):
                             st.markdown(f"🚫 **Guías No Entregadas (Marcadas 'NO' en Hoja):** `{reparto_sel['guias_no_entregadas'].replace(',', ', ')}`")
-                        ruta_sel_disp = reparto_sel.get('ruta_espejo') or reparto_sel['ruta_nueva'] or reparto_sel['ruta_original']
-                        st.markdown(f"**Ruta en Disco de Consulta (Espejo):** `{ruta_sel_disp}`")
                         unc_sel_disp = get_network_unc_path(ruta_sel_disp)
                         if unc_sel_disp and unc_sel_disp != ruta_sel_disp:
                             st.caption(f"🌐 **Ruta de Red (para otras PCs):** `{unc_sel_disp}`")

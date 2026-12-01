@@ -316,23 +316,33 @@ def open_reparto_folder(reparto_id: int, db: Session = Depends(get_db)):
             raise HTTPException(status_code=400, detail="La carpeta no tiene una ruta válida asignada.")
             
         import os
-        from services.file_manager import resolve_accessible_folder
+        from services.file_manager import (
+            resolve_accessible_folder,
+            normalize_unc_path,
+            get_candidate_folder_paths
+        )
 
+        path_to_open = normalize_unc_path(path_to_open)
         target_dir = resolve_accessible_folder(path_to_open, reparto.estado)
         if not target_dir:
+            tried = [f"`{str(p)}`" for p in get_candidate_folder_paths(path_to_open, reparto.estado)]
+            tried_str = ", ".join(tried)
             if reparto.estado == "ORGANIZADO":
                 raise HTTPException(
                     status_code=404, 
-                    detail=f"El reparto fue organizado con éxito, pero la carpeta física no es accesible desde este equipo. Ruta registrada: {path_to_open}"
+                    detail=(
+                        f"El reparto fue organizado con éxito, pero la carpeta física no es accesible desde este equipo. "
+                        f"Ruta registrada: `{path_to_open}` | Rutas probadas: {tried_str}"
+                    )
                 )
             else:
                 raise HTTPException(
                     status_code=404, 
-                    detail=f"La carpeta no existe físicamente en el sistema: {path_to_open}"
+                    detail=f"La carpeta no existe físicamente en el sistema: `{path_to_open}`"
                 )
             
         # Open folder in Windows File Explorer
-        os.startfile(str(target_dir.resolve()))
+        os.startfile(str(target_dir))
         return {
             "status": "success",
             "message": f"Carpeta abierta en el explorador: {str(target_dir)}"
