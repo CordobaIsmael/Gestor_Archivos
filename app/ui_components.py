@@ -18,6 +18,29 @@ from services.file_manager import get_network_unc_path
 
 API_URL = settings.API_URL
 
+_fragment = getattr(st, "fragment", getattr(st, "experimental_fragment", lambda fn: fn))
+
+
+@st.cache_data(max_entries=128, show_spinner=False)
+def _get_pdf_page_count(pdf_path_str: str, mtime_ns: int) -> int:
+    doc = fitz.open(pdf_path_str)
+    try:
+        return len(doc)
+    finally:
+        doc.close()
+
+
+@st.cache_data(max_entries=64, show_spinner=False)
+def _render_pdf_page_b64(pdf_path_str: str, mtime_ns: int, page_idx: int, dpi: int = 160) -> str:
+    doc = fitz.open(pdf_path_str)
+    try:
+        safe_idx = max(0, min(page_idx, len(doc) - 1))
+        page = doc[safe_idx]
+        pix = page.get_pixmap(dpi=dpi)
+        return base64.b64encode(pix.tobytes("png")).decode("utf-8")
+    finally:
+        doc.close()
+
 def render_interactive_pdf_viewer(b64_img: str, height: int = 580):
     """Renders a responsive, interactive pan & zoom PDF image viewer with zero external dependencies."""
     html_code = f"""<!DOCTYPE html>
@@ -46,7 +69,7 @@ def render_interactive_pdf_viewer(b64_img: str, height: int = 580):
   }}
   #controls {{
     position: absolute;
-    top: 10px;
+    bottom: 10px;
     right: 10px;
     z-index: 50;
     display: flex;
@@ -91,8 +114,12 @@ def render_interactive_pdf_viewer(b64_img: str, height: int = 580):
   }}
   #hint {{
     position: absolute;
-    bottom: 8px;
+    bottom: 10px;
     left: 10px;
+    max-width: calc(100% - 210px);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     z-index: 40;
     color: #94a3b8;
     font-size: 11px;
@@ -268,6 +295,10 @@ def inject_custom_css():
         
         html, body, [class*="css"] {
             font-family: 'Outfit', sans-serif;
+        }
+
+        [data-testid="stAppViewContainer"] {
+            overflow-anchor: none;
         }
         
         /* Main background and card styling */
@@ -446,19 +477,451 @@ def render_stats(organized_count: int, revision_count: int, revision_label: str 
         unsafe_allow_html=True
     )
 
+@_fragment
+def _render_reparto_form_fragment(
+    reparto: dict,
+    on_resolve_callback,
+    salida_path,
+    modo_historico: bool,
+    current_user,
+    is_admin: bool,
+    es_devuelto: bool,
+    is_blocked_for_operator: bool
+):
+    """Isolated fragment for the left-column revision form so field edits never reload the page or PDF viewer."""
+    rep_id = reparto['id']
+
+    def _mark_active(rid=rep_id):
+        st.session_state["active_revision_id"] = rid
+
+    st.markdown("##### 🛠️ Datos del Reparto")
+    
+    if is_blocked_for_operator:
+        st.warning(
+            "🔒 **Edición Bloqueada para Operarios:** Este reparto fue devuelto a revisión para corrección de datos. "
+            "Por seguridad, **únicamente los usuarios Administradores** tienen autorización para editar sus datos y re-organizarlo."
+        )
+    elif es_devuelto and is_admin:
+        st.info(
+            "ℹ️ **Reparto Devuelto a Revisión:** Estás editando este reparto con permisos de Administrador."
+        )
+
+    # Show motivo revision, missing, unsigned, excluded and found guias alerts
+    if reparto.get("motivo_revision"):
+        st.error(f"🛑 **Motivo de Revisión:** {reparto['motivo_revision']}")
+    if reparto.get("guias_faltantes"):
+        clean_falt = ", ".join(dict.fromkeys([g.strip() for g in reparto['guias_faltantes'].split(",") if g.strip()]))
+        st.error(f"⚠️ **Guías Faltantes:** {clean_falt}")
+    if reparto.get("guias_sin_firma"):
+        clean_sf = ", ".join(dict.fromkeys([g.strip() for g in reparto['guias_sin_firma'].split(",") if g.strip()]))
+        st.warning(f"✍️ **Guías Sin Firma:** {clean_sf}")
+    if reparto.get("guias_no_entregadas"):
+        clean_ne = ", ".join(dict.fromkeys([g.strip() for g in reparto['guias_no_entregadas'].split(",") if g.strip()]))
+        st.info(f"🚫 **Guías No Entregadas (Marcadas 'NO' en Hoja):** {clean_ne}")
+    if reparto.get("guias_encontradas"):
+        clean_enc = ", ".join(dict.fromkeys([g.strip() for g in reparto['guias_encontradas'].split(",") if g.strip()]))
+        with st.expander("✅ Guías Encontradas"):
+            st.write(clean_enc)
+    
+    # Button to open the folder in File Explorer
+    if st.button("📂 Abrir Carpeta en Explorador", key=f"open_rev_folder_{rep_id}", on_click=_mark_active, use_container_width=True):
+        try:
+            res_open = requests.post(f"{API_URL}/api/repartos/{rep_id}/open")
+            if res_open.status_code == 200:
+                st.toast("Carpeta abierta en el Explorador.")
+            else:
+                st.error(res_open.json().get("detail", "Error al abrir la carpeta."))
+        except Exception as ex:
+            st.error(f"Error de conexión: {ex}")
+
+    unc_rev_p = get_network_unc_path(reparto.get("ruta_nueva") or reparto.get("ruta_original") or "")
+    if unc_rev_p and unc_rev_p != (reparto.get("ruta_nueva") or reparto.get("ruta_original")):
+        st.caption(f"🌐 **Ruta de Red:** `{unc_rev_p}`")
+
+    empresa_options = ["INTERPROVINCIAL", "OTAPEYA"]
+    default_empresa_idx = 0
+    if reparto["empresa"] in empresa_options:
+        default_empresa_idx = empresa_options.index(reparto["empresa"])
+        
+    empresa = st.selectbox(
+        "Empresa", 
+        options=empresa_options, 
+        index=default_empresa_idx,
+        disabled=is_blocked_for_operator,
+        key=f"emp_{rep_id}",
+        on_change=_mark_active
+    )
+    
+    # Default date parsing
+    default_date = date.today()
+    if reparto["fecha"]:
+        try:
+            default_date = datetime.strptime(reparto["fecha"], "%Y-%m-%d").date()
+        except ValueError:
+            pass
+    
+    fecha = st.date_input(
+        "Fecha de Reparto", 
+        value=default_date, 
+        format="DD/MM/YYYY",
+        disabled=is_blocked_for_operator,
+        key=f"fecha_{rep_id}",
+        on_change=_mark_active
+    )
+    
+    suc_clean_cur = (reparto.get("sucursal") or "").upper().strip()
+    emp_clean_cur = (empresa or reparto.get("empresa") or "").upper().strip()
+
+    if emp_clean_cur == "OTAPEYA":
+        valid_suc_list = "CC, BA, NQ"
+        min_dig_hint = 1
+        hint_label = "Sin mínimo de dígitos para Otapeya"
+        placeholder_suc = "CC, BA o NQ"
+    else:
+        valid_suc_list = ", ".join(SUCURSALES_INTERPROVINCIAL.keys())
+        min_dig_hint = get_min_digits_for_sucursal(suc_clean_cur, empresa="INTERPROVINCIAL")
+        hint_label = f"Mínimo {min_dig_hint} dígitos para {suc_clean_cur or 'esta sucursal'}"
+        placeholder_suc = "Ej. BB, CF, NQ, TD, VR, OL, GR, TA..."
+
+    sucursal = st.text_input(
+        f"Sucursal ({valid_suc_list})", 
+        value=reparto["sucursal"] if reparto["sucursal"] else "",
+        placeholder=placeholder_suc,
+        disabled=is_blocked_for_operator,
+        key=f"suc_{rep_id}",
+        on_change=_mark_active
+    )
+    if emp_clean_cur == "OTAPEYA":
+        st.caption("🏢 **Otapeya**: Únicamente `CC` (Casa Central / Bahía), `BA` (Capital) y `NQ` (Neuquén) — *Sin límite mínimo de dígitos*")
+    
+    nro_reparto = st.text_input(
+        f"Número de Reparto ({hint_label})", 
+        value=reparto["nro_reparto"] if reparto["nro_reparto"] else "",
+        placeholder=f"Ej. {'138232' if min_dig_hint >= 6 else '123'}",
+        disabled=is_blocked_for_operator,
+        key=f"num_{rep_id}",
+        on_change=_mark_active
+    )
+    
+    # Resolution for missing guias
+    resolucion_inputs = {}
+    if reparto.get("guias_faltantes"):
+        st.markdown("---")
+        st.markdown("##### 🔍 Gestión de Guías Faltantes")
+        st.info("Para cada guía que no se encontró físicamente, selecciona el motivo o ingresa una observación:")
+        
+        faltantes_list = list(dict.fromkeys([g.strip() for g in reparto["guias_faltantes"].split(",") if g.strip()]))
+        
+        opciones_resolucion = [
+            "Guia Escaneada",
+            "Vuelta a Deposito",
+            "En REMISION",
+            "Numeración inexistente",
+            "Otro"
+        ]
+        
+        for idx, g in enumerate(faltantes_list):
+            st.markdown(f"**Guía `{g}`:**")
+            col_est, col_obs = st.columns([1, 1])
+            with col_est:
+                estado_res = st.selectbox(
+                    f"Estado / Motivo ({g})",
+                    options=opciones_resolucion,
+                    disabled=is_blocked_for_operator,
+                    key=f"res_estado_{rep_id}_{idx}_{g}",
+                    on_change=_mark_active
+                )
+            with col_obs:
+                placeholder_obs = (
+                    "Ej. Indicar número real de guía (ej. x.22.135744)..."
+                    if estado_res == "Numeración inexistente"
+                    else "Ej. Justificado por encargado..."
+                )
+                observacion = st.text_input(
+                    f"Observación ({g})",
+                    key=f"res_obs_{rep_id}_{idx}_{g}",
+                    disabled=is_blocked_for_operator,
+                    placeholder=placeholder_obs,
+                    on_change=_mark_active
+                )
+                
+            resolucion_inputs[g] = {
+                "estado": estado_res,
+                "observacion": observacion
+            }
+
+    # Resolution for unsigned guias
+    resolucion_firma_inputs = {}
+    if reparto.get("guias_sin_firma"):
+        st.markdown("---")
+        st.markdown("##### ✍️ Gestión de Guías Sin Firma")
+        st.info("Las siguientes guías fueron digitalizadas pero **no tienen firma detectada**. Indica el motivo para autorizar el archivo:")
+        
+        sin_firma_list = list(dict.fromkeys([g.strip() for g in reparto["guias_sin_firma"].split(",") if g.strip()]))
+        
+        opciones_firma = [
+            "Firma ilegible / Trazo tenue",
+            "Entregado con conformidad verbal / digital",
+            "Reclamar firma al chofer",
+            "Firma en otra hoja / anexo",
+            "Autorizado por supervisor"
+        ]
+        
+        for idx, g in enumerate(sin_firma_list):
+            st.markdown(f"**Guía `{g}`:**")
+            col_est_f, col_obs_f = st.columns([1, 1])
+            with col_est_f:
+                estado_firma = st.selectbox(
+                    f"Motivo sin firma ({g})",
+                    options=opciones_firma,
+                    disabled=is_blocked_for_operator,
+                    key=f"res_firma_estado_{rep_id}_{idx}_{g}",
+                    on_change=_mark_active
+                )
+            with col_obs_f:
+                observacion_f = st.text_input(
+                    f"Observación ({g})",
+                    key=f"res_firma_obs_{rep_id}_{idx}_{g}",
+                    disabled=is_blocked_for_operator,
+                    placeholder="Ej. Cliente autorizó por WhatsApp / Reclamar a chofer...",
+                    on_change=_mark_active
+                )
+                
+            resolucion_firma_inputs[g] = {
+                "estado": estado_firma,
+                "observacion": observacion_f
+            }
+    
+    # Resolve button & duplicate override
+    st.write("")
+    permitir_duplicado = st.checkbox(
+        "⚠️ Permitir guardar como duplicado / reimpresión", 
+        key=f"dup_{rep_id}",
+        disabled=is_blocked_for_operator,
+        on_change=_mark_active,
+        help="Tilda esta opción si ya existe otro reparto con el mismo número pero deseas guardarlo igualmente."
+    )
+    
+    if is_blocked_for_operator:
+        st.button("🔒 Edición reservada exclusivamente para Administradores", key=f"btn_blocked_{rep_id}", disabled=True, use_container_width=True)
+    elif st.button("✓ Guardar y Organizar Carpeta", key=f"btn_{rep_id}", on_click=_mark_active, use_container_width=True):
+        suc_clean = sucursal.strip().upper()
+        emp_clean = empresa.strip().upper()
+
+        if emp_clean == "OTAPEYA":
+            if suc_clean == "BB":
+                suc_clean = "CC"
+            elif suc_clean == "CF":
+                suc_clean = "BA"
+
+        is_valid_dig, act_dig, req_dig = validate_nro_reparto_digits(suc_clean, nro_reparto.strip(), empresa=emp_clean)
+
+        if not sucursal.strip() or not nro_reparto.strip():
+            st.error("Por favor completa los campos de Sucursal y Número de Reparto.")
+        elif emp_clean == "OTAPEYA" and suc_clean not in ["CC", "BA", "NQ"]:
+            st.error(f"Para OTAPEYA las únicas sucursales válidas son CC (Bahía), BA (Capital) y NQ (Neuquén). Ingresaste: '{suc_clean}'.")
+        elif emp_clean == "INTERPROVINCIAL" and suc_clean in ["CC", "BA"]:
+            st.error("Las siglas CC y BA pertenecen exclusivamente a Otapeya. Para Interprovincial utiliza BB (Bahía Blanca) o CF (Capital Federal).")
+        elif not is_valid_sucursal_for_empresa(emp_clean, suc_clean):
+            valid_list = ", ".join(get_valid_sucursales(emp_clean).keys())
+            st.error(f"Por favor ingresa una sucursal válida para {emp_clean}. Debe ser una de: {valid_list}")
+        elif not is_valid_dig:
+            st.error(
+                f"El número de reparto para la sucursal {suc_clean} es incompleto o inválido. "
+                f"Requiere como mínimo {req_dig} dígitos numéricos (ingresaste: {act_dig})."
+            )
+        else:
+            payload = {
+                "empresa": empresa,
+                "fecha": fecha.isoformat(),
+                "sucursal": suc_clean,
+                "nro_reparto": nro_reparto.strip(),
+                "salida_path": salida_path.strip() if salida_path else None,
+                "resolucion_guias_faltantes": resolucion_inputs if resolucion_inputs else None,
+                "resolucion_guias_sin_firma": resolucion_firma_inputs if resolucion_firma_inputs else None,
+                "modo_historico": modo_historico,
+                "usuario_id": current_user.get("id") if current_user else None,
+                "usuario_legajo": current_user.get("legajo") if current_user else None,
+                "permitir_duplicado": permitir_duplicado
+            }
+            
+            try:
+                res = requests.post(f"{API_URL}/api/repartos/{rep_id}/resolve", json=payload)
+                if res.status_code == 200:
+                    st.success("Carpeta organizada y guardada con éxito.")
+                    on_resolve_callback()
+                else:
+                    st.error(f"Error al procesar: {res.json().get('detail', 'Unknown error')}")
+            except Exception as e:
+                st.error(f"Error de conexión con el servidor: {e}")
+
+    if is_admin:
+        st.write("")
+        with st.popover("🗑️ Anular y Borrar Carpeta para Re-escanear", use_container_width=True):
+            st.markdown("##### ⚠️ Confirmar Anulación y Borrado Físico")
+            st.error(
+                "Esta acción cambiará el estado del reparto a **ANULADO** en la base de datos y "
+                "**eliminará definitivamente la carpeta física y sus PDFs de disco**, "
+                "permitiendo volver a escanear este reparto desde cero sin conflictos."
+            )
+            motivo_anul = st.text_input(
+                "Motivo de descarte:", 
+                value="Re-escaneo desde cero por escaneo defectuoso", 
+                key=f"motivo_anul_rev_{rep_id}",
+                on_change=_mark_active
+            )
+            confirm_del = st.checkbox(
+                "Confirmo la eliminación física permanente de los archivos en disco.", 
+                key=f"chk_anul_rev_{rep_id}",
+                on_change=_mark_active
+            )
+            if st.button("🚨 Eliminar Definitivamente y Anular", key=f"btn_anular_rev_{rep_id}", type="primary", disabled=not confirm_del, use_container_width=True):
+                try:
+                    payload_anul = {
+                        "usuario_id": current_user.get("id") if current_user else None,
+                        "usuario_legajo": current_user.get("legajo") if current_user else None,
+                        "motivo": motivo_anul.strip() if motivo_anul else "Anulado para re-escaneo"
+                    }
+                    res_a = requests.post(f"{API_URL}/api/repartos/{rep_id}/anular", json=payload_anul)
+                    if res_a.status_code == 200:
+                        st.toast(f"✅ Reparto #{reparto.get('nro_reparto') or rep_id} anulado y eliminado del disco.")
+                        on_resolve_callback()
+                    else:
+                        st.error(res_a.json().get("detail", "Error al anular reparto."))
+                except Exception as ex_an:
+                    st.error(f"Error de conexión: {ex_an}")
+
+
+@_fragment
+def _render_reparto_pdf_fragment(rep_id: int, folder_path_str: str):
+    """Isolated fragment for the right-column PDF viewer so switching PDFs/pages never reloads the page or form."""
+    folder_path = Path(folder_path_str)
+    st.markdown("##### 📄 Visor de PDF")
+    
+    # Scan for PDF files in the revision directory
+    pdf_files = []
+    if folder_path.exists() and folder_path.is_dir():
+        pdf_files = sorted(list(folder_path.glob("*.pdf")), key=lambda p: p.name)
+        
+    if not pdf_files:
+        st.warning("No se encontraron archivos PDF en esta carpeta.")
+        return
+
+    # File selector with up/down quick navigation arrows
+    pdf_options = {p.name: p for p in pdf_files}
+    pdf_names = list(pdf_options.keys())
+    sel_key = f"pdf_sel_{rep_id}"
+    page_key = f"pdf_page_{rep_id}"
+
+    if sel_key not in st.session_state or st.session_state[sel_key] not in pdf_names:
+        st.session_state[sel_key] = pdf_names[0]
+
+    cur_idx = pdf_names.index(st.session_state[sel_key])
+
+    def _on_pdf_select(rid=rep_id, pk=page_key):
+        st.session_state["active_revision_id"] = rid
+        if pk in st.session_state:
+            st.session_state[pk] = 1
+
+    def _prev_pdf(rid=rep_id, k=sel_key, pk=page_key, names=pdf_names):
+        st.session_state["active_revision_id"] = rid
+        cur = st.session_state.get(k, names[0])
+        idx = names.index(cur) if cur in names else 0
+        if idx > 0:
+            st.session_state[k] = names[idx - 1]
+            if pk in st.session_state:
+                st.session_state[pk] = 1
+
+    def _next_pdf(rid=rep_id, k=sel_key, pk=page_key, names=pdf_names):
+        st.session_state["active_revision_id"] = rid
+        cur = st.session_state.get(k, names[0])
+        idx = names.index(cur) if cur in names else 0
+        if idx < len(names) - 1:
+            st.session_state[k] = names[idx + 1]
+            if pk in st.session_state:
+                st.session_state[pk] = 1
+
+    def _on_page_change(rid=rep_id):
+        st.session_state["active_revision_id"] = rid
+
+    if len(pdf_names) > 1:
+        st.markdown(
+            f"<div style='font-size: 0.85rem; color: #cbd5e1; margin-bottom: 4px;'>"
+            f"Archivo PDF (<strong>{cur_idx + 1}</strong> de <strong>{len(pdf_names)}</strong>):</div>",
+            unsafe_allow_html=True
+        )
+    c_pdf_sel, c_pdf_up, c_pdf_down = st.columns([6.5, 1, 1], gap="small")
+    with c_pdf_sel:
+        selected_pdf_name = st.selectbox(
+            "Archivo PDF:",
+            options=pdf_names,
+            key=sel_key,
+            on_change=_on_pdf_select,
+            label_visibility="collapsed"
+        )
+    with c_pdf_up:
+        st.button(
+            "▲",
+            key=f"pdf_prev_{rep_id}",
+            on_click=_prev_pdf,
+            disabled=(cur_idx <= 0),
+            use_container_width=True,
+            help="PDF anterior"
+        )
+    with c_pdf_down:
+        st.button(
+            "▼",
+            key=f"pdf_next_{rep_id}",
+            on_click=_next_pdf,
+            disabled=(cur_idx >= len(pdf_names) - 1),
+            use_container_width=True,
+            help="PDF siguiente"
+        )
+    
+    selected_pdf_path = pdf_options[selected_pdf_name]
+    
+    # Direct full-tab link in Chrome
+    st.markdown(
+        f"<a href='{API_URL}/api/repartos/{rep_id}/files/{selected_pdf_name}' target='_blank' style='display:inline-block; margin-bottom: 8px; font-size: 0.85rem; color: #3b82f6; text-decoration: none; font-weight: bold;'>🔗 Abrir este PDF en pestaña completa de Chrome</a>",
+        unsafe_allow_html=True
+    )
+    
+    try:
+        mtime_ns = selected_pdf_path.stat().st_mtime_ns
+        num_pages = _get_pdf_page_count(str(selected_pdf_path), mtime_ns)
+        
+        # Page selection controls
+        if num_pages > 1:
+            if page_key in st.session_state and st.session_state[page_key] > num_pages:
+                st.session_state[page_key] = 1
+            page_num = st.number_input(
+                f"Página (1-{num_pages}):",
+                min_value=1,
+                max_value=num_pages,
+                value=1,
+                key=page_key,
+                on_change=_on_page_change
+            )
+        else:
+            page_num = 1
+            
+        # Render page to PNG bytes (cached for instant switching without jitter)
+        b64_img = _render_pdf_page_b64(str(selected_pdf_path), mtime_ns, page_num - 1, dpi=160)
+        
+        # Display the interactive pan & zoom viewer
+        render_interactive_pdf_viewer(b64_img, height=580)
+        
+    except Exception as pdf_err:
+        st.error(f"Error al abrir o renderizar el PDF: {pdf_err}")
+
+
 def render_reparto_row(reparto: dict, on_resolve_callback, salida_path=None, modo_historico=False, current_user=None):
     """Renders an interactive manual editor and PDF viewer inside a collapsible container for Revision items."""
     folder_path = Path(reparto['ruta_nueva'])
     folder_name = folder_path.name
     
-    # Keep expander open if user has interacted with any field or selected a PDF in this reparto
-    is_active = (
-        f"pdf_sel_{reparto['id']}" in st.session_state or 
-        f"pdf_page_{reparto['id']}" in st.session_state or
-        f"suc_{reparto['id']}" in st.session_state or
-        f"num_{reparto['id']}" in st.session_state or
-        f"emp_{reparto['id']}" in st.session_state
-    )
+    # Only keep THIS specific reparto expanded if the user explicitly interacted with it
+    is_active = (st.session_state.get("active_revision_id") == reparto['id'])
     
     is_admin = bool(current_user and current_user.get("rol") == "ADMIN")
     es_devuelto = bool(reparto.get("motivo_revision") and "Devuelto" in str(reparto.get("motivo_revision")))
@@ -469,355 +932,26 @@ def render_reparto_row(reparto: dict, on_resolve_callback, salida_path=None, mod
     with st.expander(f"📁 {folder_name}{badge_rev} | 👤 Operador: {op_info} (ID: {reparto['id']})", expanded=is_active):
         st.markdown(f"**Ruta actual de revisión:** `{reparto['ruta_nueva']}` &nbsp;|&nbsp; 👤 **Escaneado por:** `{op_info}`")
         
-        # Split layout: Left column for the form, Right column for the PDF viewer
+        # Split layout: Left column for the form, Right column for the PDF viewer (each isolated in its own fragment)
         col_form, col_pdf = st.columns([1, 1])
         
-        # ----------------- COLUMNA IZQUIERDA: FORMULARIO -----------------
         with col_form:
-            st.markdown("##### 🛠️ Datos del Reparto")
-            
-            if is_blocked_for_operator:
-                st.warning(
-                    "🔒 **Edición Bloqueada para Operarios:** Este reparto fue devuelto a revisión para corrección de datos. "
-                    "Por seguridad, **únicamente los usuarios Administradores** tienen autorización para editar sus datos y re-organizarlo."
-                )
-            elif es_devuelto and is_admin:
-                st.info(
-                    "ℹ️ **Reparto Devuelto a Revisión:** Estás editando este reparto con permisos de Administrador."
-                )
-
-            # Show motivo revision, missing, unsigned, excluded and found guias alerts
-            if reparto.get("motivo_revision"):
-                st.error(f"🛑 **Motivo de Revisión:** {reparto['motivo_revision']}")
-            if reparto.get("guias_faltantes"):
-                clean_falt = ", ".join(dict.fromkeys([g.strip() for g in reparto['guias_faltantes'].split(",") if g.strip()]))
-                st.error(f"⚠️ **Guías Faltantes:** {clean_falt}")
-            if reparto.get("guias_sin_firma"):
-                clean_sf = ", ".join(dict.fromkeys([g.strip() for g in reparto['guias_sin_firma'].split(",") if g.strip()]))
-                st.warning(f"✍️ **Guías Sin Firma:** {clean_sf}")
-            if reparto.get("guias_no_entregadas"):
-                clean_ne = ", ".join(dict.fromkeys([g.strip() for g in reparto['guias_no_entregadas'].split(",") if g.strip()]))
-                st.info(f"🚫 **Guías No Entregadas (Marcadas 'NO' en Hoja):** {clean_ne}")
-            if reparto.get("guias_encontradas"):
-                clean_enc = ", ".join(dict.fromkeys([g.strip() for g in reparto['guias_encontradas'].split(",") if g.strip()]))
-                with st.expander("✅ Guías Encontradas"):
-                    st.write(clean_enc)
-            
-            # Button to open the folder in File Explorer
-            if st.button("📂 Abrir Carpeta en Explorador", key=f"open_rev_folder_{reparto['id']}", use_container_width=True):
-                try:
-                    res_open = requests.post(f"{API_URL}/api/repartos/{reparto['id']}/open")
-                    if res_open.status_code == 200:
-                        st.toast("Carpeta abierta en el Explorador.")
-                    else:
-                        st.error(res_open.json().get("detail", "Error al abrir la carpeta."))
-                except Exception as ex:
-                    st.error(f"Error de conexión: {ex}")
-
-            unc_rev_p = get_network_unc_path(reparto.get("ruta_nueva") or reparto.get("ruta_original") or "")
-            if unc_rev_p and unc_rev_p != (reparto.get("ruta_nueva") or reparto.get("ruta_original")):
-                st.caption(f"🌐 **Ruta de Red:** `{unc_rev_p}`")
-
-            empresa_options = ["INTERPROVINCIAL", "OTAPEYA"]
-            default_empresa_idx = 0
-            if reparto["empresa"] in empresa_options:
-                default_empresa_idx = empresa_options.index(reparto["empresa"])
-                
-            empresa = st.selectbox(
-                "Empresa", 
-                options=empresa_options, 
-                index=default_empresa_idx,
-                disabled=is_blocked_for_operator,
-                key=f"emp_{reparto['id']}"
+            _render_reparto_form_fragment(
+                reparto=reparto,
+                on_resolve_callback=on_resolve_callback,
+                salida_path=salida_path,
+                modo_historico=modo_historico,
+                current_user=current_user,
+                is_admin=is_admin,
+                es_devuelto=es_devuelto,
+                is_blocked_for_operator=is_blocked_for_operator
             )
-            
-            # Default date parsing
-            default_date = date.today()
-            if reparto["fecha"]:
-                try:
-                    default_date = datetime.strptime(reparto["fecha"], "%Y-%m-%d").date()
-                except ValueError:
-                    pass
-            
-            fecha = st.date_input(
-                "Fecha de Reparto", 
-                value=default_date, 
-                format="DD/MM/YYYY",
-                disabled=is_blocked_for_operator,
-                key=f"fecha_{reparto['id']}"
-            )
-            
-            suc_clean_cur = (reparto.get("sucursal") or "").upper().strip()
-            emp_clean_cur = (empresa or reparto.get("empresa") or "").upper().strip()
-
-            if emp_clean_cur == "OTAPEYA":
-                valid_suc_list = "CC, BA, NQ"
-                min_dig_hint = 1
-                hint_label = "Sin mínimo de dígitos para Otapeya"
-                placeholder_suc = "CC, BA o NQ"
-            else:
-                valid_suc_list = ", ".join(SUCURSALES_INTERPROVINCIAL.keys())
-                min_dig_hint = get_min_digits_for_sucursal(suc_clean_cur, empresa="INTERPROVINCIAL")
-                hint_label = f"Mínimo {min_dig_hint} dígitos para {suc_clean_cur or 'esta sucursal'}"
-                placeholder_suc = "Ej. BB, CF, NQ, TD, VR, OL, GR, TA..."
-
-            sucursal = st.text_input(
-                f"Sucursal ({valid_suc_list})", 
-                value=reparto["sucursal"] if reparto["sucursal"] else "",
-                placeholder=placeholder_suc,
-                disabled=is_blocked_for_operator,
-                key=f"suc_{reparto['id']}"
-            )
-            if emp_clean_cur == "OTAPEYA":
-                st.caption("🏢 **Otapeya**: Únicamente `CC` (Casa Central / Bahía), `BA` (Capital) y `NQ` (Neuquén) — *Sin límite mínimo de dígitos*")
-            
-            nro_reparto = st.text_input(
-                f"Número de Reparto ({hint_label})", 
-                value=reparto["nro_reparto"] if reparto["nro_reparto"] else "",
-                placeholder=f"Ej. {'138232' if min_dig_hint >= 6 else '123'}",
-                disabled=is_blocked_for_operator,
-                key=f"num_{reparto['id']}"
-            )
-            
-            # Resolution for missing guias
-            resolucion_inputs = {}
-            if reparto.get("guias_faltantes"):
-                st.markdown("---")
-                st.markdown("##### 🔍 Gestión de Guías Faltantes")
-                st.info("Para cada guía que no se encontró físicamente, selecciona el motivo o ingresa una observación:")
-                
-                faltantes_list = list(dict.fromkeys([g.strip() for g in reparto["guias_faltantes"].split(",") if g.strip()]))
-                
-                opciones_resolucion = [
-                    "Guia Escaneada",
-                    "Vuelta a Deposito",
-                    "En REMISION",
-                    "Numeración inexistente",
-                    "Otro"
-                ]
-                
-                for idx, g in enumerate(faltantes_list):
-                    st.markdown(f"**Guía `{g}`:**")
-                    col_est, col_obs = st.columns([1, 1])
-                    with col_est:
-                        estado_res = st.selectbox(
-                            f"Estado / Motivo ({g})",
-                            options=opciones_resolucion,
-                            disabled=is_blocked_for_operator,
-                            key=f"res_estado_{reparto['id']}_{idx}_{g}"
-                        )
-                    with col_obs:
-                        placeholder_obs = (
-                            "Ej. Indicar número real de guía (ej. x.22.135744)..."
-                            if estado_res == "Numeración inexistente"
-                            else "Ej. Justificado por encargado..."
-                        )
-                        observacion = st.text_input(
-                            f"Observación ({g})",
-                            key=f"res_obs_{reparto['id']}_{idx}_{g}",
-                            disabled=is_blocked_for_operator,
-                            placeholder=placeholder_obs
-                        )
                         
-                    resolucion_inputs[g] = {
-                        "estado": estado_res,
-                        "observacion": observacion
-                    }
-
-            # Resolution for unsigned guias
-            resolucion_firma_inputs = {}
-            if reparto.get("guias_sin_firma"):
-                st.markdown("---")
-                st.markdown("##### ✍️ Gestión de Guías Sin Firma")
-                st.info("Las siguientes guías fueron digitalizadas pero **no tienen firma detectada**. Indica el motivo para autorizar el archivo:")
-                
-                sin_firma_list = list(dict.fromkeys([g.strip() for g in reparto["guias_sin_firma"].split(",") if g.strip()]))
-                
-                opciones_firma = [
-                    "Firma ilegible / Trazo tenue",
-                    "Entregado con conformidad verbal / digital",
-                    "Reclamar firma al chofer",
-                    "Firma en otra hoja / anexo",
-                    "Autorizado por supervisor"
-                ]
-                
-                for idx, g in enumerate(sin_firma_list):
-                    st.markdown(f"**Guía `{g}`:**")
-                    col_est_f, col_obs_f = st.columns([1, 1])
-                    with col_est_f:
-                        estado_firma = st.selectbox(
-                            f"Motivo sin firma ({g})",
-                            options=opciones_firma,
-                            disabled=is_blocked_for_operator,
-                            key=f"res_firma_estado_{reparto['id']}_{idx}_{g}"
-                        )
-                    with col_obs_f:
-                        observacion_f = st.text_input(
-                            f"Observación ({g})",
-                            key=f"res_firma_obs_{reparto['id']}_{idx}_{g}",
-                            disabled=is_blocked_for_operator,
-                            placeholder="Ej. Cliente autorizó por WhatsApp / Reclamar a chofer..."
-                        )
-                        
-                    resolucion_firma_inputs[g] = {
-                        "estado": estado_firma,
-                        "observacion": observacion_f
-                    }
-            
-            # Resolve button & duplicate override
-            st.write("")
-            permitir_duplicado = st.checkbox(
-                "⚠️ Permitir guardar como duplicado / reimpresión", 
-                key=f"dup_{reparto['id']}",
-                disabled=is_blocked_for_operator,
-                help="Tilda esta opción si ya existe otro reparto con el mismo número pero deseas guardarlo igualmente."
-            )
-            
-            if is_blocked_for_operator:
-                st.button("🔒 Edición reservada exclusivamente para Administradores", key=f"btn_blocked_{reparto['id']}", disabled=True, use_container_width=True)
-            elif st.button("✓ Guardar y Organizar Carpeta", key=f"btn_{reparto['id']}", use_container_width=True):
-                suc_clean = sucursal.strip().upper()
-                emp_clean = empresa.strip().upper()
-
-                if emp_clean == "OTAPEYA":
-                    if suc_clean == "BB":
-                        suc_clean = "CC"
-                    elif suc_clean == "CF":
-                        suc_clean = "BA"
-
-                is_valid_dig, act_dig, req_dig = validate_nro_reparto_digits(suc_clean, nro_reparto.strip(), empresa=emp_clean)
-
-                if not sucursal.strip() or not nro_reparto.strip():
-                    st.error("Por favor completa los campos de Sucursal y Número de Reparto.")
-                elif emp_clean == "OTAPEYA" and suc_clean not in ["CC", "BA", "NQ"]:
-                    st.error(f"Para OTAPEYA las únicas sucursales válidas son CC (Bahía), BA (Capital) y NQ (Neuquén). Ingresaste: '{suc_clean}'.")
-                elif emp_clean == "INTERPROVINCIAL" and suc_clean in ["CC", "BA"]:
-                    st.error("Las siglas CC y BA pertenecen exclusivamente a Otapeya. Para Interprovincial utiliza BB (Bahía Blanca) o CF (Capital Federal).")
-                elif not is_valid_sucursal_for_empresa(emp_clean, suc_clean):
-                    valid_list = ", ".join(get_valid_sucursales(emp_clean).keys())
-                    st.error(f"Por favor ingresa una sucursal válida para {emp_clean}. Debe ser una de: {valid_list}")
-                elif not is_valid_dig:
-                    st.error(
-                        f"El número de reparto para la sucursal {suc_clean} es incompleto o inválido. "
-                        f"Requiere como mínimo {req_dig} dígitos numéricos (ingresaste: {act_dig})."
-                    )
-                else:
-                    payload = {
-                        "empresa": empresa,
-                        "fecha": fecha.isoformat(),
-                        "sucursal": suc_clean,
-                        "nro_reparto": nro_reparto.strip(),
-                        "salida_path": salida_path.strip() if salida_path else None,
-                        "resolucion_guias_faltantes": resolucion_inputs if resolucion_inputs else None,
-                        "resolucion_guias_sin_firma": resolucion_firma_inputs if resolucion_firma_inputs else None,
-                        "modo_historico": modo_historico,
-                        "usuario_id": current_user.get("id") if current_user else None,
-                        "usuario_legajo": current_user.get("legajo") if current_user else None,
-                        "permitir_duplicado": permitir_duplicado
-                    }
-                    
-                    try:
-                        res = requests.post(f"{API_URL}/api/repartos/{reparto['id']}/resolve", json=payload)
-                        if res.status_code == 200:
-                            st.success("Carpeta organizada y guardada con éxito.")
-                            on_resolve_callback()
-                        else:
-                            st.error(f"Error al procesar: {res.json().get('detail', 'Unknown error')}")
-                    except Exception as e:
-                        st.error(f"Error de conexión con el servidor: {e}")
-
-            if is_admin:
-                st.write("")
-                with st.popover("🗑️ Anular y Borrar Carpeta para Re-escanear", use_container_width=True):
-                    st.markdown("##### ⚠️ Confirmar Anulación y Borrado Físico")
-                    st.error(
-                        "Esta acción cambiará el estado del reparto a **ANULADO** en la base de datos y "
-                        "**eliminará definitivamente la carpeta física y sus PDFs de disco**, "
-                        "permitiendo volver a escanear este reparto desde cero sin conflictos."
-                    )
-                    motivo_anul = st.text_input(
-                        "Motivo de descarte:", 
-                        value="Re-escaneo desde cero por escaneo defectuoso", 
-                        key=f"motivo_anul_rev_{reparto['id']}"
-                    )
-                    confirm_del = st.checkbox(
-                        "Confirmo la eliminación física permanente de los archivos en disco.", 
-                        key=f"chk_anul_rev_{reparto['id']}"
-                    )
-                    if st.button("🚨 Eliminar Definitivamente y Anular", key=f"btn_anular_rev_{reparto['id']}", type="primary", disabled=not confirm_del, use_container_width=True):
-                        try:
-                            payload_anul = {
-                                "usuario_id": current_user.get("id") if current_user else None,
-                                "usuario_legajo": current_user.get("legajo") if current_user else None,
-                                "motivo": motivo_anul.strip() if motivo_anul else "Anulado para re-escaneo"
-                            }
-                            res_a = requests.post(f"{API_URL}/api/repartos/{reparto['id']}/anular", json=payload_anul)
-                            if res_a.status_code == 200:
-                                st.toast(f"✅ Reparto #{reparto.get('nro_reparto') or reparto['id']} anulado y eliminado del disco.")
-                                on_resolve_callback()
-                            else:
-                                st.error(res_a.json().get("detail", "Error al anular reparto."))
-                        except Exception as ex_an:
-                            st.error(f"Error de conexión: {ex_an}")
-                        
-        # ----------------- COLUMNA DERECHA: VISOR DE PDF -----------------
         with col_pdf:
-            st.markdown("##### 📄 Visor de PDF")
-            
-            # Scan for PDF files in the revision directory
-            pdf_files = []
-            if folder_path.exists() and folder_path.is_dir():
-                pdf_files = sorted(list(folder_path.glob("*.pdf")), key=lambda p: p.name)
-                
-            if not pdf_files:
-                st.warning("No se encontraron archivos PDF en esta carpeta.")
-            else:
-                # File selector if multiple PDFs exist
-                pdf_options = {p.name: p for p in pdf_files}
-                selected_pdf_name = st.selectbox(
-                    "Archivo PDF:", 
-                    options=list(pdf_options.keys()), 
-                    key=f"pdf_sel_{reparto['id']}",
-                    label_visibility="collapsed" if len(pdf_files) == 1 else "visible"
-                )
-                
-                selected_pdf_path = pdf_options[selected_pdf_name]
-                
-                # Direct full-tab link in Chrome
-                st.markdown(
-                    f"<a href='{API_URL}/api/repartos/{reparto['id']}/files/{selected_pdf_name}' target='_blank' style='display:inline-block; margin-bottom: 8px; font-size: 0.85rem; color: #3b82f6; text-decoration: none; font-weight: bold;'>🔗 Abrir este PDF en pestaña completa de Chrome</a>",
-                    unsafe_allow_html=True
-                )
-                
-                try:
-                    # Open the PDF using PyMuPDF (fitz)
-                    doc = fitz.open(selected_pdf_path)
-                    num_pages = len(doc)
-                    
-                    # Page selection controls
-                    if num_pages > 1:
-                        page_num = st.number_input(
-                            f"Página (1-{num_pages}):",
-                            min_value=1,
-                            max_value=num_pages,
-                            value=1,
-                            key=f"pdf_page_{reparto['id']}"
-                        )
-                    else:
-                        page_num = 1
-                        
-                    # Render page to PNG bytes with high clarity
-                    page = doc[page_num - 1]
-                    pix = page.get_pixmap(dpi=160) # render page to image with crisp DPI
-                    img_data = pix.tobytes("png")
-                    b64_img = base64.b64encode(img_data).decode("utf-8")
-                    doc.close()
-                    
-                    # Display the interactive pan & zoom viewer
-                    render_interactive_pdf_viewer(b64_img, height=580)
-                    
-                except Exception as pdf_err:
-                    st.error(f"Error al abrir o renderizar el PDF: {pdf_err}")
+            _render_reparto_pdf_fragment(
+                rep_id=reparto['id'],
+                folder_path_str=str(folder_path)
+            )
 
 def render_metrics_tab(current_user: dict, api_url: str):
     """Renders the dedicated Admin Metrics & Productivity tab with operational KPIs and PDF export."""

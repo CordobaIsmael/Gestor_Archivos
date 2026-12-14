@@ -115,8 +115,12 @@ if st.query_params.get("session_user") != current_user["legajo"]:
     st.query_params["session_user"] = current_user["legajo"]
 
 def force_rerun():
-    """Forces streamlit to refresh the dashboard."""
-    st.rerun()
+    """Forces streamlit to refresh the entire dashboard (even from inside a fragment)."""
+    st.session_state.pop("active_revision_id", None)
+    try:
+        st.rerun(scope="app")
+    except TypeError:
+        st.rerun()
 
 # Fetch records from database (via API)
 all_repartos = []
