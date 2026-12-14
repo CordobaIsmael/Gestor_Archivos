@@ -19,8 +19,8 @@ def get_metrics_summary(
     desde: Optional[date] = None,
     hasta: Optional[date] = None
 ) -> Dict[str, Any]:
-    """Calculates operational and operator productivity metrics from the database."""
-    base_query = db.query(Reparto)
+    """Calculates operational and operator productivity metrics from the database (excluding ANULADO)."""
+    base_query = db.query(Reparto).filter(Reparto.estado != 'ANULADO')
 
     if desde:
         base_query = base_query.filter(func.date(Reparto.fecha_procesamiento) >= desde)
@@ -37,21 +37,31 @@ def get_metrics_summary(
     start_of_week = today - timedelta(days=today.weekday())
     start_of_month = today.replace(day=1)
 
-    # Context counters (Overall recent activity)
-    hoy_procesados = db.query(Reparto).filter(func.date(Reparto.fecha_procesamiento) == today).count()
-    semana_procesados = db.query(Reparto).filter(func.date(Reparto.fecha_procesamiento) >= start_of_week).count()
-    mes_procesados = db.query(Reparto).filter(func.date(Reparto.fecha_procesamiento) >= start_of_month).count()
+    # Context counters (Overall recent activity, excluding ANULADO)
+    hoy_procesados = db.query(Reparto).filter(
+        Reparto.estado != 'ANULADO',
+        func.date(Reparto.fecha_procesamiento) == today
+    ).count()
+    semana_procesados = db.query(Reparto).filter(
+        Reparto.estado != 'ANULADO',
+        func.date(Reparto.fecha_procesamiento) >= start_of_week
+    ).count()
+    mes_procesados = db.query(Reparto).filter(
+        Reparto.estado != 'ANULADO',
+        func.date(Reparto.fecha_procesamiento) >= start_of_month
+    ).count()
 
     # Operator lookup mapping
     users = db.query(Usuario).all()
     users_by_legajo = {u.legajo: u for u in users}
 
-    # Aggregate TODAY counts per operator
+    # Aggregate TODAY counts per operator (excluding ANULADO)
     hoy_op_records = db.query(
         Reparto.usuario_legajo,
         Reparto.estado,
         func.count(Reparto.id)
     ).filter(
+        Reparto.estado != 'ANULADO',
         func.date(Reparto.fecha_procesamiento) == today
     ).group_by(
         Reparto.usuario_legajo,
@@ -66,15 +76,16 @@ def get_metrics_summary(
         hoy_stats_by_legajo[leg_str]["total"] += cnt
         if est == 'ORGANIZADO':
             hoy_stats_by_legajo[leg_str]["organizados"] += cnt
-        else:
+        elif est == 'EN_REVISION':
             hoy_stats_by_legajo[leg_str]["en_revision"] += cnt
 
-    # Aggregate THIS WEEK counts per operator
+    # Aggregate THIS WEEK counts per operator (excluding ANULADO)
     semana_op_records = db.query(
         Reparto.usuario_legajo,
         Reparto.estado,
         func.count(Reparto.id)
     ).filter(
+        Reparto.estado != 'ANULADO',
         func.date(Reparto.fecha_procesamiento) >= start_of_week
     ).group_by(
         Reparto.usuario_legajo,
@@ -89,7 +100,7 @@ def get_metrics_summary(
         semana_stats_by_legajo[leg_str]["total"] += cnt
         if est == 'ORGANIZADO':
             semana_stats_by_legajo[leg_str]["organizados"] += cnt
-        else:
+        elif est == 'EN_REVISION':
             semana_stats_by_legajo[leg_str]["en_revision"] += cnt
 
     # Group by operator (usuario_legajo) for filtered period
@@ -117,7 +128,7 @@ def get_metrics_summary(
         operators_data[leg]["total_procesados"] += 1
         if r.estado == 'ORGANIZADO':
             operators_data[leg]["organizados"] += 1
-        else:
+        elif r.estado == 'EN_REVISION':
             operators_data[leg]["en_revision"] += 1
 
     # Include registered users even if they have 0 in this filtered period
@@ -172,7 +183,7 @@ def get_metrics_summary(
         daily_groups[f_str]["total"] += 1
         if r.estado == 'ORGANIZADO':
             daily_groups[f_str]["organizados"] += 1
-        else:
+        elif r.estado == 'EN_REVISION':
             daily_groups[f_str]["revision"] += 1
 
     evolucion_diaria = sorted(list(daily_groups.values()), key=lambda x: x["fecha"])
@@ -483,37 +494,44 @@ class NumberedCanvas(canvas.Canvas):
 
 
 def get_available_sucursales_stats(db: Session) -> List[Dict[str, Any]]:
-    """Returns available sucursales with their current lowest and highest numeric reparto."""
-    from config.settings import settings
-    
-    # Query distinct sucursales from repartos table
-    records = db.query(Reparto.sucursal, Reparto.nro_reparto).filter(
+    """
+    Returns available (empresa, sucursal) combinations with their lowest and highest numeric reparto.
+    Only considers ORGANIZADO repartos (excludes ANULADO and EN_REVISION) and segregates by empresa
+    so shared sucursales like NQ do not collide between INTERPROVINCIAL and OTAPEYA.
+    """
+    from config.settings import get_valid_sucursales
+
+    records = db.query(Reparto.empresa, Reparto.sucursal, Reparto.nro_reparto).filter(
+        Reparto.estado == 'ORGANIZADO',
         Reparto.sucursal.isnot(None),
         Reparto.nro_reparto.isnot(None)
     ).all()
 
-    suc_groups: Dict[str, List[int]] = {}
-    for suc, num_str in records:
+    suc_groups: Dict[tuple, List[int]] = {}
+    for emp, suc, num_str in records:
+        emp_clean = str(emp or "DESCONOCIDA").strip().upper()
         suc_clean = str(suc).strip().upper()
         if not suc_clean:
             continue
-        # Extract digits
         digits = "".join(ch for ch in str(num_str) if ch.isdigit())
         if digits:
             num = int(digits)
-            if suc_clean not in suc_groups:
-                suc_groups[suc_clean] = []
-            suc_groups[suc_clean].append(num)
+            grp_key = (emp_clean, suc_clean)
+            if grp_key not in suc_groups:
+                suc_groups[grp_key] = []
+            suc_groups[grp_key].append(num)
 
     result = []
-    # Sort sucursales alphabetically
-    for suc_code in sorted(suc_groups.keys()):
-        nums = suc_groups[suc_code]
+    for emp_clean, suc_clean in sorted(suc_groups.keys()):
+        nums = suc_groups[(emp_clean, suc_clean)]
         min_n = min(nums) if nums else 0
         max_n = max(nums) if nums else 0
-        nombre = settings.VALID_SUCURSALES.get(suc_code, suc_code)
+        valid_map = get_valid_sucursales(emp_clean)
+        nombre = valid_map.get(suc_clean, suc_clean)
         result.append({
-            "codigo": suc_code,
+            "empresa": emp_clean,
+            "codigo": suc_clean,
+            "key": f"{emp_clean}|{suc_clean}",
             "nombre": nombre,
             "min_reparto": min_n,
             "max_reparto": max_n,
@@ -527,19 +545,30 @@ def get_missing_repartos_analysis(
     db: Session,
     sucursal: str,
     desde: Optional[int] = None,
-    hasta: Optional[int] = None
+    hasta: Optional[int] = None,
+    empresa: Optional[str] = None
 ) -> Dict[str, Any]:
-    """Calculates missing delivery numbers between lowest and highest reparto for a given sucursal."""
-    from config.settings import settings
+    """
+    Calculates missing delivery numbers between lowest and highest ORGANIZADO reparto
+    for a given sucursal (segregated by empresa when provided).
+    Excludes ANULADO and EN_REVISION records.
+    """
+    from config.settings import get_valid_sucursales
 
     suc_clean = sucursal.strip().upper()
-    suc_nombre = settings.VALID_SUCURSALES.get(suc_clean, suc_clean)
+    emp_clean = empresa.strip().upper() if empresa and empresa.strip() else None
+    valid_map = get_valid_sucursales(emp_clean)
+    suc_nombre = valid_map.get(suc_clean, suc_clean)
 
-    # Fetch all numeric repartos for this sucursal
-    records = db.query(Reparto.nro_reparto).filter(
+    query = db.query(Reparto.nro_reparto).filter(
+        Reparto.estado == 'ORGANIZADO',
         func.upper(Reparto.sucursal) == suc_clean,
         Reparto.nro_reparto.isnot(None)
-    ).all()
+    )
+    if emp_clean:
+        query = query.filter(func.upper(Reparto.empresa) == emp_clean)
+
+    records = query.all()
 
     existing_nums = set()
     for (num_str,) in records:
@@ -548,7 +577,9 @@ def get_missing_repartos_analysis(
             existing_nums.add(int(digits))
 
     if not existing_nums:
+        emp_label = f" ({emp_clean})" if emp_clean else ""
         return {
+            "empresa": emp_clean,
             "sucursal": suc_clean,
             "sucursal_nombre": suc_nombre,
             "desde": 0,
@@ -559,7 +590,7 @@ def get_missing_repartos_analysis(
             "porcentaje_cobertura": 0.0,
             "tramos": [],
             "numeros_faltantes": [],
-            "mensaje": f"No hay repartos registrados para la sucursal {suc_nombre} ({suc_clean})."
+            "mensaje": f"No hay repartos organizados para la sucursal {suc_nombre} ({suc_clean}){emp_label}."
         }
 
     detected_min = min(existing_nums)
@@ -572,42 +603,50 @@ def get_missing_repartos_analysis(
     if range_start > range_end:
         range_start, range_end = range_end, range_start
 
-    # Safety cap: avoid memory exhaustion if arbitrary huge range is queried (cap to 500,000)
+    # Safety cap: keep range bounded while computing gaps in O(k log k) instead of O(range)
     MAX_GAP_RANGE = 500000
     if (range_end - range_start + 1) > MAX_GAP_RANGE:
         range_end = range_start + MAX_GAP_RANGE
 
-    all_missing: List[int] = []
+    in_range_sorted = sorted(n for n in existing_nums if range_start <= n <= range_end)
+
     tramos: List[Dict[str, int]] = []
-    curr_start: Optional[int] = None
+    prev = range_start - 1
+    for n in in_range_sorted:
+        if n > prev + 1:
+            gap_start = prev + 1
+            gap_end = n - 1
+            tramos.append({
+                "desde": gap_start,
+                "hasta": gap_end,
+                "cantidad": gap_end - gap_start + 1
+            })
+        prev = n
 
-    for n in range(range_start, range_end + 1):
-        if n not in existing_nums:
-            all_missing.append(n)
-            if curr_start is None:
-                curr_start = n
-        else:
-            if curr_start is not None:
-                tramos.append({
-                    "desde": curr_start,
-                    "hasta": n - 1,
-                    "cantidad": (n - 1) - curr_start + 1
-                })
-                curr_start = None
-
-    if curr_start is not None:
+    if prev < range_end:
+        gap_start = prev + 1
         tramos.append({
-            "desde": curr_start,
+            "desde": gap_start,
             "hasta": range_end,
-            "cantidad": range_end - curr_start + 1
+            "cantidad": range_end - gap_start + 1
         })
 
+    # Materialize at most 2000 individual missing numbers for UI display
+    sample_missing: List[int] = []
+    for t in tramos:
+        remaining = 2000 - len(sample_missing)
+        if remaining <= 0:
+            break
+        take_end = min(t["hasta"], t["desde"] + remaining - 1)
+        sample_missing.extend(range(t["desde"], take_end + 1))
+
     total_in_range = range_end - range_start + 1
-    total_missing = len(all_missing)
-    total_exist_in_range = total_in_range - total_missing
+    total_exist_in_range = len(in_range_sorted)
+    total_missing = total_in_range - total_exist_in_range
     pct_cobertura = round((total_exist_in_range / total_in_range * 100), 1) if total_in_range > 0 else 0.0
 
     return {
+        "empresa": emp_clean,
         "sucursal": suc_clean,
         "sucursal_nombre": suc_nombre,
         "desde": range_start,
@@ -619,8 +658,8 @@ def get_missing_repartos_analysis(
         "total_faltantes": total_missing,
         "porcentaje_cobertura": pct_cobertura,
         "tramos": tramos,
-        # Provide sample/list of numbers (first 1000 for web UI display safety)
-        "numeros_faltantes": all_missing[:2000],
+        # Provide sample/list of numbers (first 2000 for web UI display safety)
+        "numeros_faltantes": sample_missing,
         "total_numeros_faltantes": total_missing
     }
 
@@ -697,10 +736,12 @@ def generate_missing_repartos_pdf(
     story = []
 
     # Title Banner
+    emp_name = data.get('empresa')
+    emp_prefix = f"{emp_name} — " if emp_name else ""
     suc_name = data.get('sucursal_nombre', data.get('sucursal', ''))
     suc_code = data.get('sucursal', '')
     story.append(Paragraph("GESTOR ARCHIVO | AUDITORÍA DE REPARTOS FALTANTES", title_style))
-    story.append(Paragraph(f"Control de Correlatividad Numérica — Sucursal: <b>{suc_name} ({suc_code})</b>", subtitle_style))
+    story.append(Paragraph(f"Control de Correlatividad Numérica — {emp_prefix}Sucursal: <b>{suc_name} ({suc_code})</b>", subtitle_style))
     story.append(Spacer(1, 6))
     story.append(HRFlowable(width="100%", thickness=2, color=colors.HexColor('#2563eb'), spaceBefore=2, spaceAfter=8))
 
@@ -710,7 +751,7 @@ def generate_missing_repartos_pdf(
     max_val = data.get("hasta", 0)
     meta_data = [
         [
-            Paragraph(f"<b>Sucursal Auditada:</b> {suc_name} ({suc_code})", cell_regular),
+            Paragraph(f"<b>Sucursal Auditada:</b> {emp_prefix}{suc_name} ({suc_code})", cell_regular),
             Paragraph(f"<b>Fecha de Emisión:</b> {now_str}", cell_regular)
         ],
         [

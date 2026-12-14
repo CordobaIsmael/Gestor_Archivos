@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Depends, HTTPException, Query
+from fastapi import FastAPI, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 from typing import List, Optional
 from datetime import date
@@ -66,11 +66,21 @@ def get_user_by_legajo(legajo: str, db: Session = Depends(get_db)):
 
 @app.get("/api/auth/users", summary="List all operators/users (Admin only)")
 def list_users(db: Session = Depends(get_db)):
+    from sqlalchemy import func
     users = db.query(Usuario).order_by(Usuario.legajo.asc()).all()
+    counts_rows = db.query(
+        Reparto.usuario_id,
+        func.count(Reparto.id)
+    ).filter(
+        Reparto.usuario_id.isnot(None),
+        Reparto.estado != "ANULADO"
+    ).group_by(Reparto.usuario_id).all()
+    counts_by_user_id = {uid: cnt for uid, cnt in counts_rows}
+
     user_list = []
     for u in users:
         u_dict = u.to_dict()
-        u_dict["total_repartos"] = db.query(Reparto).filter(Reparto.usuario_id == u.id).count()
+        u_dict["total_repartos"] = counts_by_user_id.get(u.id, 0)
         user_list.append(u_dict)
     return user_list
 
@@ -95,10 +105,33 @@ def create_user(data: CreateUserRequest, db: Session = Depends(get_db)):
     return {"status": "success", "user": new_user.to_dict()}
 
 @app.post("/api/auth/users/{user_id}/toggle", summary="Toggle operator active status")
-def toggle_user_active(user_id: int, db: Session = Depends(get_db)):
+def toggle_user_active(
+    user_id: int,
+    actor_user_id: Optional[int] = Query(None, description="ID of the admin performing this action"),
+    db: Session = Depends(get_db)
+):
     user = db.query(Usuario).filter(Usuario.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+
+    # Prevent deactivating own account or the last active administrator
+    if user.activo:
+        if actor_user_id is not None and actor_user_id == user.id:
+            raise HTTPException(
+                status_code=400,
+                detail="No puedes desactivar tu propio usuario mientras tienes la sesión activa."
+            )
+        if (user.rol or "").upper() == "ADMIN":
+            active_admins = db.query(Usuario).filter(
+                Usuario.rol == "ADMIN",
+                Usuario.activo == True
+            ).count()
+            if active_admins <= 1:
+                raise HTTPException(
+                    status_code=400,
+                    detail="No se puede desactivar al último Administrador activo del sistema."
+                )
+
     user.activo = not user.activo
     db.commit()
     return {"status": "success", "user": user.to_dict()}
@@ -304,8 +337,13 @@ def anular_reparto_endpoint(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error al anular reparto: {str(e)}")
 
-@app.post("/api/repartos/{reparto_id}/open", summary="Open folder in File Explorer")
-def open_reparto_folder(reparto_id: int, db: Session = Depends(get_db)):
+@app.post("/api/repartos/{reparto_id}/open", summary="Open folder in File Explorer (or return UNC path for remote PCs)")
+def open_reparto_folder(
+    reparto_id: int,
+    request: Request,
+    client_ip: Optional[str] = Query(None, description="Browser client IP when proxied via Streamlit"),
+    db: Session = Depends(get_db)
+):
     try:
         reparto = db.query(Reparto).filter(Reparto.id == reparto_id).first()
         if not reparto:
@@ -316,10 +354,12 @@ def open_reparto_folder(reparto_id: int, db: Session = Depends(get_db)):
             raise HTTPException(status_code=400, detail="La carpeta no tiene una ruta válida asignada.")
             
         import os
+        from config.settings import settings
         from services.file_manager import (
             resolve_accessible_folder,
             normalize_unc_path,
-            get_candidate_folder_paths
+            get_candidate_folder_paths,
+            get_network_unc_path
         )
 
         path_to_open = normalize_unc_path(path_to_open)
@@ -340,11 +380,22 @@ def open_reparto_folder(reparto_id: int, db: Session = Depends(get_db)):
                     status_code=404, 
                     detail=f"La carpeta no existe físicamente en el sistema: `{path_to_open}`"
                 )
+
+        effective_ip = (client_ip or (request.client.host if request.client else "") or "").strip()
+        local_ips = {"", "127.0.0.1", "::1", "localhost", settings.SERVER_IP}
+        if effective_ip not in local_ips:
+            unc_path = get_network_unc_path(str(target_dir))
+            return {
+                "status": "remote",
+                "unc_path": unc_path,
+                "message": f"Estás conectado desde otra PC ({effective_ip}). Abre esta ruta de red en tu Explorador de Windows."
+            }
             
-        # Open folder in Windows File Explorer
+        # Open folder in Windows File Explorer on local host
         os.startfile(str(target_dir))
         return {
             "status": "success",
+            "path": str(target_dir),
             "message": f"Carpeta abierta en el explorador: {str(target_dir)}"
         }
     except HTTPException as he:
@@ -405,13 +456,17 @@ def get_reparto_file(reparto_id: int, filename: str, db: Session = Depends(get_d
 @app.get("/api/system/status", summary="Get system status and storage configuration")
 def get_system_status():
     from config.settings import settings
+    from services.db import db_url, using_local_fallback
     return {
         "status": "online",
         "storage_mode": settings.STORAGE_MODE,
         "is_local_server": settings.IS_LOCAL_SERVER,
         "database_file": str(settings.DATABASE_FILE),
+        "effective_db_url": db_url,
+        "using_local_fallback": using_local_fallback,
         "dir_interprovincial": str(settings.DIR_INTERPROVINCIAL),
         "dir_otapeya": str(settings.DIR_OTAPEYA),
+        "dir_revision": str(settings.get_effective_revision_dir()),
         "server_ip": settings.SERVER_IP
     }
 
@@ -457,26 +512,29 @@ def get_faltantes_endpoint(
     sucursal: str = Query(..., description="Sucursal code (e.g. BB, CF, NQ)"),
     desde: Optional[int] = Query(None, description="Starting delivery number (optional)"),
     hasta: Optional[int] = Query(None, description="Ending delivery number (optional)"),
+    empresa: Optional[str] = Query(None, description="Empresa filter (INTERPROVINCIAL, OTAPEYA)"),
     db: Session = Depends(get_db)
 ):
     from services.metrics_service import get_missing_repartos_analysis
-    return get_missing_repartos_analysis(db=db, sucursal=sucursal, desde=desde, hasta=hasta)
+    return get_missing_repartos_analysis(db=db, sucursal=sucursal, desde=desde, hasta=hasta, empresa=empresa)
 
 @app.get("/api/metrics/faltantes/pdf", summary="Generate and download PDF audit report of missing repartos")
 def download_faltantes_pdf(
     sucursal: str = Query(..., description="Sucursal code (e.g. BB, CF, NQ)"),
     desde: Optional[int] = Query(None, description="Starting delivery number (optional)"),
     hasta: Optional[int] = Query(None, description="Ending delivery number (optional)"),
+    empresa: Optional[str] = Query(None, description="Empresa filter (INTERPROVINCIAL, OTAPEYA)"),
     admin_name: Optional[str] = Query("Administrador", description="Admin name requesting the report"),
     db: Session = Depends(get_db)
 ):
     from fastapi import Response
     from services.metrics_service import get_missing_repartos_analysis, generate_missing_repartos_pdf
     
-    analysis = get_missing_repartos_analysis(db=db, sucursal=sucursal, desde=desde, hasta=hasta)
+    analysis = get_missing_repartos_analysis(db=db, sucursal=sucursal, desde=desde, hasta=hasta, empresa=empresa)
     pdf_bytes = generate_missing_repartos_pdf(analysis, admin_name=admin_name)
     
-    filename = f"faltantes_{sucursal}_{analysis.get('desde')}_{analysis.get('hasta')}.pdf"
+    emp_slug = f"{analysis['empresa']}_" if analysis.get("empresa") else ""
+    filename = f"faltantes_{emp_slug}{sucursal}_{analysis.get('desde')}_{analysis.get('hasta')}.pdf"
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",

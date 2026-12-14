@@ -134,6 +134,7 @@ class Settings(BaseSettings):
     DIR_INTERPROVINCIAL: Path = Path(r"A:\AD_INTERPROVINCIAL")
     DIR_OTAPEYA: Path = Path(r"A:\AD_OTAPEYA")
     DIR_BASE_DATOS: Path = Path(r"A:\BASE_GESTOR_ARCHIVOS")
+    DIR_REVISION_COMPARTIDA: Path = Path(r"A:\BASE_GESTOR_ARCHIVOS\Revision")
     DATABASE_FILE: Path = Path(r"A:\BASE_GESTOR_ARCHIVOS\gestor_archivos.db")
     DATABASE_URL: str = "sqlite:///A:/BASE_GESTOR_ARCHIVOS/gestor_archivos.db"
 
@@ -170,14 +171,35 @@ class Settings(BaseSettings):
             self.DIR_INTERPROVINCIAL = Path(r"A:\AD_INTERPROVINCIAL")
             self.DIR_OTAPEYA = Path(r"A:\AD_OTAPEYA")
             self.DIR_BASE_DATOS = Path(r"A:\BASE_GESTOR_ARCHIVOS")
+            self.DIR_REVISION_COMPARTIDA = Path(r"A:\BASE_GESTOR_ARCHIVOS\Revision")
             self.DATABASE_FILE = Path(r"A:\BASE_GESTOR_ARCHIVOS\gestor_archivos.db")
             self.DATABASE_URL = "sqlite:///A:/BASE_GESTOR_ARCHIVOS/gestor_archivos.db"
         else:
             self.DIR_INTERPROVINCIAL = Path(rf"\\{self.STORAGE_SERVER_IP}\ad_interprovincial_red")
             self.DIR_OTAPEYA = Path(rf"\\{self.STORAGE_SERVER_IP}\ad_otapeya_red")
             self.DIR_BASE_DATOS = Path(rf"\\{self.STORAGE_SERVER_IP}\base_gestor_archivos")
+            self.DIR_REVISION_COMPARTIDA = Path(rf"\\{self.STORAGE_SERVER_IP}\base_gestor_archivos\Revision")
             self.DATABASE_FILE = Path(rf"\\{self.STORAGE_SERVER_IP}\base_gestor_archivos\gestor_archivos.db")
             self.DATABASE_URL = f"sqlite://///{self.STORAGE_SERVER_IP}/base_gestor_archivos/gestor_archivos.db"
+
+    def get_effective_revision_dir(self) -> Path:
+        """
+        Returns the shared Revision folder on the central storage (so all PCs on the LAN
+        can view and resolve each other's revisions) when accessible, falling back to local Revision/.
+        """
+        try:
+            if self.IS_LOCAL_SERVER:
+                if Path("A:/").exists() and self.DIR_BASE_DATOS.exists():
+                    self.DIR_REVISION_COMPARTIDA.mkdir(parents=True, exist_ok=True)
+                    return self.DIR_REVISION_COMPARTIDA
+            else:
+                if is_network_server_available(self.STORAGE_SERVER_IP) and self.DIR_BASE_DATOS.exists():
+                    self.DIR_REVISION_COMPARTIDA.mkdir(parents=True, exist_ok=True)
+                    return self.DIR_REVISION_COMPARTIDA
+        except Exception as e:
+            print(f"Note: Shared revision directory unavailable, falling back to local Revision/: {e}")
+        self.REVISION.mkdir(parents=True, exist_ok=True)
+        return self.REVISION
 
     def create_directories(self):
         """Creates the necessary directories if they do not exist."""

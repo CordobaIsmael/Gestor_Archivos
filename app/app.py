@@ -43,8 +43,16 @@ from ui_components import (
     render_header, 
     render_stats, 
     render_reparto_row,
-    render_metrics_tab
+    render_metrics_tab,
+    handle_open_reparto_folder,
+    get_http_session,
+    extract_api_error,
+    fetch_all_repartos,
+    fetch_users,
+    fetch_reparto_files,
+    invalidate_data_cache
 )
+from urllib.parse import quote
 
 # Configuration
 st.set_page_config(
@@ -68,7 +76,7 @@ if "user" not in st.session_state or st.session_state["user"] is None:
     persisted_legajo = st.query_params.get("session_user")
     if persisted_legajo:
         try:
-            r_val = requests.get(f"{API_URL}/api/auth/user-by-legajo/{persisted_legajo}")
+            r_val = get_http_session().get(f"{API_URL}/api/auth/user-by-legajo/{persisted_legajo}", timeout=(5, 10))
             if r_val.status_code == 200:
                 st.session_state["user"] = r_val.json()["user"]
             else:
@@ -94,17 +102,19 @@ if "user" not in st.session_state or st.session_state["user"] is None:
                         st.error("Por favor completa todos los campos.")
                     else:
                         try:
-                            res_login = requests.post(
+                            res_login = get_http_session().post(
                                 f"{API_URL}/api/auth/login",
-                                json={"legajo": legajo_input.strip(), "password": password_input.strip()}
+                                json={"legajo": legajo_input.strip(), "password": password_input.strip()},
+                                timeout=(5, 15)
                             )
                             if res_login.status_code == 200:
                                 user_logged = res_login.json()["user"]
                                 st.session_state["user"] = user_logged
                                 st.query_params["session_user"] = user_logged["legajo"]
+                                invalidate_data_cache()
                                 st.rerun()
                             else:
-                                st.error(res_login.json().get("detail", "Credenciales incorrectas."))
+                                st.error(extract_api_error(res_login, "Credenciales incorrectas."))
                         except Exception as ex:
                             st.error(f"Error al conectar con el servidor: {ex}")
     st.stop()
@@ -122,14 +132,10 @@ def force_rerun():
     except TypeError:
         st.rerun()
 
-# Fetch records from database (via API)
+# Fetch records from database (cached for 30s with keep-alive HTTP session)
 all_repartos = []
 try:
-    res = requests.get(f"{API_URL}/api/repartos")
-    if res.status_code == 200:
-        all_repartos = res.json()
-    else:
-        st.error("Error al cargar datos desde el backend.")
+    all_repartos = fetch_all_repartos(API_URL)
 except Exception as e:
     st.warning("El servidor backend no está respondiendo. Por favor, asegúrate de que el backend esté iniciado.")
     st.info("Puedes iniciar el servidor backend ejecutando el archivo `launcher.py` en tu terminal.")
@@ -161,14 +167,15 @@ with col_pwd:
                 st.error("Completa ambos campos.")
             else:
                 try:
-                    r_chg = requests.post(
+                    r_chg = get_http_session().post(
                         f"{API_URL}/api/auth/users/{current_user['id']}/change-password",
-                        json={"password_actual": p_act.strip(), "password_nueva": p_new.strip()}
+                        json={"password_actual": p_act.strip(), "password_nueva": p_new.strip()},
+                        timeout=(5, 15)
                     )
                     if r_chg.status_code == 200:
                         st.toast("Contraseña actualizada con éxito.")
                     else:
-                        st.error(r_chg.json().get("detail", "Error al cambiar contraseña."))
+                        st.error(extract_api_error(r_chg, "Error al cambiar contraseña."))
                 except Exception as ex:
                     st.error(f"Error: {ex}")
 
@@ -206,7 +213,7 @@ if st.sidebar.button("🚀 Procesar Entrada", type="primary", use_container_widt
                 "usuario_id": current_user["id"],
                 "usuario_legajo": current_user["legajo"]
             }
-            res = requests.post(f"{API_URL}/api/process", json=payload)
+            res = get_http_session().post(f"{API_URL}/api/process", json=payload, timeout=(5, 300))
             if res.status_code == 200:
                 data = res.json().get("data", {})
                 organizados_res = data.get("organizados", [])
@@ -215,11 +222,16 @@ if st.sidebar.button("🚀 Procesar Entrada", type="primary", use_container_widt
                     "organizados": len(organizados_res),
                     "revision": len(revision_res)
                 }
+                invalidate_data_cache()
                 st.rerun()
             else:
-                st.sidebar.error(f"Error: {res.json().get('detail', 'Error desconocido')}")
+                st.sidebar.error(f"Error: {extract_api_error(res, 'Error desconocido')}")
         except Exception as e:
             st.sidebar.error(f"No se pudo conectar al servidor backend: {e}")
+
+if st.sidebar.button("🔄 Actualizar Datos", use_container_width=True, help="Recargar inmediatamente los datos desde la base de datos"):
+    invalidate_data_cache()
+    st.rerun()
 
 # Split by state
 organizados = [r for r in all_repartos if r["estado"] == "ORGANIZADO"]
@@ -254,30 +266,61 @@ if st.session_state.get("process_feedback"):
     else:
         st.info("ℹ️ No se encontraron nuevas carpetas con archivos PDF para procesar en la carpeta de Entrada.")
 
-# Tabs layout
+# Lazy navigation bar (only executes the selected view on each rerun)
 if is_admin:
-    admin_view_choice = st.session_state.get("admin_rev_view_toggle", "Mis Revisiones")
     if len(todas_revisiones) > len(mis_revisiones):
         tab_rev_label = f"⚠️ En Revisión ({len(mis_revisiones)} mías / {len(todas_revisiones)} total)"
     else:
         tab_rev_label = f"⚠️ En Revisión ({len(mis_revisiones)})"
 
-    tab_revision, tab_search, tab_organizados, tab_metricas, tab_operadores = st.tabs([
-        tab_rev_label, 
-        "🔍 Buscar Reparto",
-        f"✓ Organizados ({len(organizados)})",
-        "📊 Métricas & Rendimiento",
-        "👥 Gestión de Operadores"
-    ])
+    nav_options = ["revision", "search", "organizados", "metricas", "operadores"]
+    nav_labels = {
+        "revision": tab_rev_label,
+        "search": "🔍 Buscar Reparto",
+        "organizados": f"✓ Organizados ({len(organizados)})",
+        "metricas": "📊 Métricas & Rendimiento",
+        "operadores": "👥 Gestión de Operadores"
+    }
 else:
-    tab_revision, tab_search, tab_organizados, tab_metricas = st.tabs([
-        f"⚠️ En Revisión ({len(mis_revisiones)})", 
-        "🔍 Buscar Reparto",
-        f"✓ Organizados ({len(organizados)})",
-        "📊 Métricas & Faltantes"
-    ])
+    nav_options = ["revision", "search", "organizados", "metricas"]
+    nav_labels = {
+        "revision": f"⚠️ En Revisión ({len(mis_revisiones)})",
+        "search": "🔍 Buscar Reparto",
+        "organizados": f"✓ Organizados ({len(organizados)})",
+        "metricas": "📊 Métricas & Faltantes"
+    }
 
-with tab_revision:
+if st.session_state.get("active_nav_tab") not in nav_options:
+    st.session_state["active_nav_tab"] = "revision"
+
+if hasattr(st, "segmented_control"):
+    picked_tab = st.segmented_control(
+        "Sección:",
+        options=nav_options,
+        format_func=lambda k: nav_labels[k],
+        default=st.session_state["active_nav_tab"],
+        selection_mode="single",
+        label_visibility="collapsed",
+        key="main_nav_control"
+    )
+    if picked_tab is not None:
+        st.session_state["active_nav_tab"] = picked_tab
+    active_tab = st.session_state["active_nav_tab"]
+else:
+    active_tab = st.radio(
+        "Sección:",
+        options=nav_options,
+        format_func=lambda k: nav_labels[k],
+        index=nav_options.index(st.session_state["active_nav_tab"]),
+        horizontal=True,
+        label_visibility="collapsed",
+        key="main_nav_radio"
+    )
+    st.session_state["active_nav_tab"] = active_tab
+
+st.markdown("---")
+
+if active_tab == "revision":
     st.markdown("### 🛠️ Carpetas Pendientes de Identificación")
     st.markdown(
         "Las siguientes carpetas no contenían una **Hoja de Reparto** identificable o les faltaban "
@@ -375,7 +418,7 @@ with tab_revision:
                 st.session_state["revision_page"] = current_page + 1
                 st.rerun()
 
-with tab_search:
+elif active_tab == "search":
     st.markdown("### 🔍 Buscador Inteligente (Repartos y Guías Individuales)")
     st.markdown("Busca por **Número de Reparto** (ej: `138232`), **Sucursal** (`BB`, `NQN`), **Operador** (`1101`) o **Número de Guía Individual** (ej: `845563` o `BB.1.845563`).")
     
@@ -475,14 +518,7 @@ with tab_search:
                         st.write("")
                         if r.get("estado") != "ANULADO":
                             if st.button("📂 Explorador Local", key=f"open_btn_{r['id']}", use_container_width=True):
-                                try:
-                                    res_open = requests.post(f"{API_URL}/api/repartos/{r['id']}/open")
-                                    if res_open.status_code == 200:
-                                        st.toast("Carpeta abierta en el Explorador.")
-                                    else:
-                                        st.error(res_open.json().get("detail", "Error al abrir."))
-                                except Exception as ex:
-                                    st.error(f"Error de conexión: {ex}")
+                                handle_open_reparto_folder(r['id'], API_URL)
                                     
                             if is_admin and r.get("estado") == "ORGANIZADO":
                                 with st.popover("🔄 Devolver a Revisión", use_container_width=True):
@@ -490,15 +526,17 @@ with tab_search:
                                     st.write("Mueve la carpeta física de vuelta a `Revision/` para corregir datos erróneos de OCR (Empresa, Sucursal, Fecha o Nro de Reparto).")
                                     if st.button("Confirmar Devolución", key=f"btn_return_search_{r['id']}", type="primary", use_container_width=True):
                                         try:
-                                            res_ret = requests.post(
+                                            res_ret = get_http_session().post(
                                                 f"{API_URL}/api/repartos/{r['id']}/return-to-revision",
-                                                params={"usuario_id": current_user["id"]}
+                                                params={"usuario_id": current_user["id"]},
+                                                timeout=(5, 30)
                                             )
                                             if res_ret.status_code == 200:
+                                                invalidate_data_cache()
                                                 st.toast("✅ Reparto devuelto a Revisión exitosamente.")
                                                 st.rerun()
                                             else:
-                                                st.error(res_ret.json().get("detail", "Error al devolver a revisión."))
+                                                st.error(extract_api_error(res_ret, "Error al devolver a revisión."))
                                         except Exception as ex:
                                             st.error(f"Error de conexión: {ex}")
 
@@ -526,44 +564,41 @@ with tab_search:
                                                 "usuario_legajo": current_user["legajo"],
                                                 "motivo": motivo_anul_s.strip() if motivo_anul_s else "Anulado para re-escaneo"
                                             }
-                                            res_an = requests.post(f"{API_URL}/api/repartos/{r['id']}/anular", json=payload_anul)
+                                            res_an = get_http_session().post(f"{API_URL}/api/repartos/{r['id']}/anular", json=payload_anul, timeout=(5, 30))
                                             if res_an.status_code == 200:
+                                                invalidate_data_cache()
                                                 st.toast(f"✅ Reparto #{r.get('nro_reparto') or r['id']} anulado y eliminado del disco.")
                                                 st.rerun()
                                             else:
-                                                st.error(res_an.json().get("detail", "Error al anular."))
+                                                st.error(extract_api_error(res_an, "Error al anular."))
                                         except Exception as ex:
                                             st.error(f"Error de conexión: {ex}")
                         else:
                             st.caption("🔒 Archivos borrados")
                                 
-                    # Fetch and display web PDF files directly
+                    # Fetch and display web PDF files directly (cached 30s)
                     if r.get("estado") != "ANULADO":
                         with st.expander("📄 Ver / Descargar Documentos PDF de este Reparto"):
                             try:
-                                r_files = requests.get(f"{API_URL}/api/repartos/{r['id']}/files")
-                                if r_files.status_code == 200:
-                                    pdf_list = r_files.json()
-                                    if not pdf_list:
-                                        st.info("No se encontraron archivos PDF en la carpeta de este reparto.")
-                                    else:
-                                        for pdf_f in pdf_list:
-                                            file_url = f"{API_URL}/api/repartos/{r['id']}/files/{pdf_f['name']}"
-                                            c_f1, c_f2 = st.columns([3, 1])
-                                            with c_f1:
-                                                icon_p = "📋" if pdf_f.get("is_hoja") else "📄"
-                                                st.markdown(f"{icon_p} **{pdf_f['name']}** <span style='color: #888; font-size: 0.8rem;'>({pdf_f['size_kb']} KB)</span>", unsafe_allow_html=True)
-                                            with c_f2:
-                                                st.markdown(
-                                                    f"<a href='{file_url}' target='_blank' style='display: inline-block; width: 100%; text-align: center; background-color: #2563eb; color: white; padding: 4px 8px; border-radius: 4px; text-decoration: none; font-size: 0.85rem; font-weight: bold;'>👁️ Ver PDF</a>",
-                                                    unsafe_allow_html=True
-                                                )
+                                pdf_list = fetch_reparto_files(API_URL, r['id'])
+                                if not pdf_list:
+                                    st.info("No se encontraron archivos PDF en la carpeta de este reparto.")
                                 else:
-                                    st.error("No se pudo cargar la lista de archivos.")
+                                    for pdf_f in pdf_list:
+                                        file_url = f"{API_URL}/api/repartos/{r['id']}/files/{quote(pdf_f['name'])}"
+                                        c_f1, c_f2 = st.columns([3, 1])
+                                        with c_f1:
+                                            icon_p = "📋" if pdf_f.get("is_hoja") else "📄"
+                                            st.markdown(f"{icon_p} **{pdf_f['name']}** <span style='color: #888; font-size: 0.8rem;'>({pdf_f['size_kb']} KB)</span>", unsafe_allow_html=True)
+                                        with c_f2:
+                                            st.markdown(
+                                                f"<a href='{file_url}' target='_blank' style='display: inline-block; width: 100%; text-align: center; background-color: #2563eb; color: white; padding: 4px 8px; border-radius: 4px; text-decoration: none; font-size: 0.85rem; font-weight: bold;'>👁️ Ver PDF</a>",
+                                                unsafe_allow_html=True
+                                            )
                             except Exception as e_f:
                                 st.error(f"Error al listar PDFs: {e_f}")
 
-with tab_organizados:
+elif active_tab == "organizados":
     st.markdown("### 🗂️ Historial de Archivos Organizados")
     st.markdown("Lista de todas las carpetas procesadas y movidas a su estructura jerárquica correspondiente.")
     
@@ -573,8 +608,7 @@ with tab_organizados:
         # Build pandas DataFrame for display and export
         df_data = []
         for r in organizados:
-            ruta_ori = Path(r["ruta_original"]).name
-            ruta_nue = r["ruta_nueva"].replace(str(settings.BASE_DIR), "")
+            ruta_ori = Path(r["ruta_original"]).name if r.get("ruta_original") else "Sin ruta"
             
             df_data.append({
                 "ID": r["id"],
@@ -589,26 +623,29 @@ with tab_organizados:
                 "No Entregadas": (r.get("guias_no_entregadas") or "").replace(",", ", ") if r.get("guias_no_entregadas") else "Ninguna",
                 "Fecha Procesamiento": r.get("fecha_procesamiento") or "",
                 "Carpeta Original": ruta_ori,
-                "Ruta Consulta (Espejo)": r.get("ruta_espejo") or r["ruta_nueva"]
+                "Ruta Consulta (Espejo)": r.get("ruta_espejo") or r.get("ruta_nueva") or ""
             })
             
         df = pd.DataFrame(df_data)
 
-        # Excel Export Section
+        # Excel Export Section (deferred on-demand generation on click, no rerun)
+        def _build_excel_bytes(dataframe: pd.DataFrame) -> bytes:
+            import io
+            buf = io.BytesIO()
+            with pd.ExcelWriter(buf, engine='openpyxl') as writer:
+                dataframe.to_excel(writer, index=False, sheet_name="Repartos")
+            return buf.getvalue()
+
         col_exp1, col_exp2 = st.columns([3, 1])
         with col_exp1:
             st.markdown(f"**Total de repartos organizados:** `{len(df)}`")
         with col_exp2:
-            import io
-            excel_buffer = io.BytesIO()
-            with pd.ExcelWriter(excel_buffer, engine='openpyxl') as writer:
-                df.to_excel(writer, index=False, sheet_name="Repartos")
-            
             st.download_button(
                 label="📥 Exportar a Excel (.xlsx)",
-                data=excel_buffer.getvalue(),
+                data=lambda: _build_excel_bytes(df),
                 file_name=f"Reporte_Repartos_{date.today().strftime('%Y%m%d')}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                on_click="ignore",
                 use_container_width=True
             )
         
@@ -679,14 +716,7 @@ with tab_organizados:
                     with col_action:
                         st.write("")  # Vertical alignment
                         if st.button("📂 Abrir Carpeta", key="btn_open_organized", use_container_width=True):
-                            try:
-                                res_open = requests.post(f"{API_URL}/api/repartos/{reparto_sel['id']}/open")
-                                if res_open.status_code == 200:
-                                    st.toast("Carpeta abierta en el Explorador de Archivos.")
-                                else:
-                                    st.error(res_open.json().get("detail", "Error al abrir la carpeta."))
-                            except Exception as ex:
-                                st.error(f"Error de conexión: {ex}")
+                            handle_open_reparto_folder(reparto_sel['id'], API_URL)
 
                         if is_admin:
                             with st.popover("🔄 Devolver a Revisión", use_container_width=True):
@@ -694,48 +724,48 @@ with tab_organizados:
                                 st.write(f"Mueve la carpeta física de vuelta a `Revision/` para corregir datos erróneos de OCR (Empresa, Sucursal, Fecha o Nro de Reparto).")
                                 if st.button("Confirmar Devolución", key=f"btn_confirm_return_{reparto_sel['id']}", type="primary", use_container_width=True):
                                     try:
-                                        res_ret = requests.post(
+                                        res_ret = get_http_session().post(
                                             f"{API_URL}/api/repartos/{reparto_sel['id']}/return-to-revision",
-                                            params={"usuario_id": current_user["id"]}
+                                            params={"usuario_id": current_user["id"]},
+                                            timeout=(5, 30)
                                         )
                                         if res_ret.status_code == 200:
+                                            invalidate_data_cache()
                                             st.toast("✅ Reparto devuelto a Revisión exitosamente.")
                                             st.rerun()
                                         else:
-                                            st.error(res_ret.json().get("detail", "Error al devolver a revisión."))
+                                            st.error(extract_api_error(res_ret, "Error al devolver a revisión."))
                                     except Exception as ex:
                                         st.error(f"Error de conexión: {ex}")
 
-                    # List and view PDF files directly in web
+                    # List and view PDF files directly in web (cached 30s)
                     st.markdown("##### 📄 Documentos Digitalizados (Acceso Web)")
                     try:
-                        r_files = requests.get(f"{API_URL}/api/repartos/{reparto_sel['id']}/files")
-                        if r_files.status_code == 200:
-                            pdf_list = r_files.json()
-                            if not pdf_list:
-                                st.info("No se encontraron archivos PDF.")
-                            else:
-                                for pdf_f in pdf_list:
-                                    file_url = f"{API_URL}/api/repartos/{reparto_sel['id']}/files/{pdf_f['name']}"
-                                    c_f1, c_f2 = st.columns([3, 1])
-                                    with c_f1:
-                                        icon_p = "📋" if pdf_f.get("is_hoja") else "📄"
-                                        st.markdown(f"{icon_p} **{pdf_f['name']}** <span style='color: #888; font-size: 0.8rem;'>({pdf_f['size_kb']} KB)</span>", unsafe_allow_html=True)
-                                    with c_f2:
-                                        st.markdown(
-                                            f"<a href='{file_url}' target='_blank' style='display: inline-block; width: 100%; text-align: center; background-color: #2563eb; color: white; padding: 4px 8px; border-radius: 4px; text-decoration: none; font-size: 0.85rem; font-weight: bold;'>👁️ Ver PDF</a>",
-                                            unsafe_allow_html=True
-                                        )
+                        pdf_list = fetch_reparto_files(API_URL, reparto_sel['id'])
+                        if not pdf_list:
+                            st.info("No se encontraron archivos PDF.")
+                        else:
+                            for pdf_f in pdf_list:
+                                file_url = f"{API_URL}/api/repartos/{reparto_sel['id']}/files/{quote(pdf_f['name'])}"
+                                c_f1, c_f2 = st.columns([3, 1])
+                                with c_f1:
+                                    icon_p = "📋" if pdf_f.get("is_hoja") else "📄"
+                                    st.markdown(f"{icon_p} **{pdf_f['name']}** <span style='color: #888; font-size: 0.8rem;'>({pdf_f['size_kb']} KB)</span>", unsafe_allow_html=True)
+                                with c_f2:
+                                    st.markdown(
+                                        f"<a href='{file_url}' target='_blank' style='display: inline-block; width: 100%; text-align: center; background-color: #2563eb; color: white; padding: 4px 8px; border-radius: 4px; text-decoration: none; font-size: 0.85rem; font-weight: bold;'>👁️ Ver PDF</a>",
+                                        unsafe_allow_html=True
+                                    )
                     except Exception as e_f:
                         st.error(f"Error al listar PDFs: {e_f}")
 
 # ----------------- METRICS & AUDIT TAB (ADMIN & OPERATOR) -----------------
-with tab_metricas:
+elif active_tab == "metricas":
     render_metrics_tab(current_user, API_URL)
 
 # ----------------- OPERATOR MANAGEMENT TAB (ADMIN ONLY) -----------------
-if is_admin:
-    with tab_operadores:
+elif active_tab == "operadores":
+    if is_admin:
         st.markdown("### 👥 Administración de Operadores de Escáner")
         st.markdown("Administra los usuarios autorizados para operar los puestos de digitalización y monitorea su productividad.")
         
@@ -757,65 +787,95 @@ if is_admin:
                             st.error("Por favor completa todos los campos del nuevo operador.")
                         else:
                             try:
-                                r_create = requests.post(
+                                r_create = get_http_session().post(
                                     f"{API_URL}/api/auth/users/create",
                                     json={
                                         "legajo": new_legajo.strip(),
                                         "nombre": new_nombre.strip(),
                                         "password": new_pwd.strip(),
                                         "rol": new_rol
-                                    }
+                                    },
+                                    timeout=(5, 15)
                                 )
                                 if r_create.status_code == 200:
+                                    invalidate_data_cache()
                                     st.success(f"¡Operador {new_legajo} ({new_nombre}) creado con éxito!")
                                     st.rerun()
                                 else:
-                                    st.error(r_create.json().get("detail", "Error al crear operador."))
+                                    st.error(extract_api_error(r_create, "Error al crear operador."))
                             except Exception as ex:
                                 st.error(f"Error de conexión: {ex}")
                                 
-        # Operator List & Productivity
+        # Operator List & Productivity (cached 30s)
         with col_list_users:
             st.markdown("##### 📋 Operadores Registrados")
             try:
-                r_users = requests.get(f"{API_URL}/api/auth/users")
-                if r_users.status_code == 200:
-                    users_data = r_users.json()
-                    
-                    for u in users_data:
-                        with st.container(border=True):
-                            c_u1, c_u2, c_u3 = st.columns([2, 2, 2])
-                            with c_u1:
-                                estado_icon = "🟢 Activo" if u["activo"] else "🔴 Inactivo"
-                                st.markdown(f"**Legajo `{u['legajo']}`** ({u['nombre']})")
-                                st.markdown(f"Rol: `{u['rol']}` &nbsp;|&nbsp; {estado_icon}")
-                            with c_u2:
-                                st.markdown(f"📁 Repartos: **{u.get('total_repartos', 0)}**")
-                            with c_u3:
-                                with st.popover("⚙️ Acciones"):
-                                    st.markdown(f"**Opciones para {u['legajo']}**")
-                                    # Toggle active
-                                    toggle_label = "Desactivar Usuario" if u["activo"] else "Activar Usuario"
-                                    if st.button(toggle_label, key=f"tgl_{u['id']}", use_container_width=True):
-                                        requests.post(f"{API_URL}/api/auth/users/{u['id']}/toggle")
-                                        st.rerun()
-                                    
-                                    # Reset password / DNI
-                                    st.markdown("---")
-                                    st.markdown("##### Restablecer Clave (DNI)")
-                                    reset_pwd_input = st.text_input("Nueva Clave / DNI:", type="password", key=f"rst_p_{u['id']}")
-                                    if st.button("Guardar Clave", key=f"btn_rst_{u['id']}", use_container_width=True):
-                                        if reset_pwd_input.strip():
-                                            r_rst = requests.post(
+                users_data = fetch_users(API_URL)
+                for u in users_data:
+                    with st.container(border=True):
+                        c_u1, c_u2, c_u3 = st.columns([2, 2, 2])
+                        with c_u1:
+                            estado_icon = "🟢 Activo" if u["activo"] else "🔴 Inactivo"
+                            st.markdown(f"**Legajo `{u['legajo']}`** ({u['nombre']})")
+                            st.markdown(f"Rol: `{u['rol']}` &nbsp;|&nbsp; {estado_icon}")
+                        with c_u2:
+                            st.markdown(f"📁 Repartos: **{u.get('total_repartos', 0)}**")
+                        with c_u3:
+                            with st.popover("⚙️ Acciones"):
+                                st.markdown(f"**Opciones para {u['legajo']}**")
+                                is_self = (u["id"] == current_user["id"])
+                                active_admins_count = sum(
+                                    1 for usr in users_data
+                                    if usr.get("activo") and (usr.get("rol") or "").upper() == "ADMIN"
+                                )
+                                is_last_active_admin = (
+                                    u["activo"]
+                                    and (u.get("rol") or "").upper() == "ADMIN"
+                                    and active_admins_count <= 1
+                                )
+                                # Toggle active (protected against self-deactivation & last admin lockout)
+                                toggle_label = "Desactivar Usuario" if u["activo"] else "Activar Usuario"
+                                toggle_disabled = (u["activo"] and (is_self or is_last_active_admin))
+                                if is_self:
+                                    st.caption("🔒 Tu sesión activa (no puedes desactivarte).")
+                                elif is_last_active_admin:
+                                    st.caption("🔒 Único Administrador activo del sistema.")
+                                if st.button(toggle_label, key=f"tgl_{u['id']}", disabled=toggle_disabled, use_container_width=True):
+                                    try:
+                                        r_tgl = get_http_session().post(
+                                            f"{API_URL}/api/auth/users/{u['id']}/toggle",
+                                            params={"actor_user_id": current_user["id"]},
+                                            timeout=(5, 15)
+                                        )
+                                        if r_tgl.status_code == 200:
+                                            invalidate_data_cache()
+                                            st.toast(f"Estado actualizado para {u['legajo']}.")
+                                            st.rerun()
+                                        else:
+                                            st.error(extract_api_error(r_tgl, "No se pudo cambiar el estado."))
+                                    except Exception as ex_t:
+                                        st.error(f"Error de conexión: {ex_t}")
+                                
+                                # Reset password / DNI
+                                st.markdown("---")
+                                st.markdown("##### Restablecer Clave (DNI)")
+                                reset_pwd_input = st.text_input("Nueva Clave / DNI:", type="password", key=f"rst_p_{u['id']}")
+                                if st.button("Guardar Clave", key=f"btn_rst_{u['id']}", use_container_width=True):
+                                    if not reset_pwd_input.strip():
+                                        st.warning("Ingresa una nueva contraseña antes de guardar.")
+                                    else:
+                                        try:
+                                            r_rst = get_http_session().post(
                                                 f"{API_URL}/api/auth/users/{u['id']}/reset-password",
-                                                json={"password_nueva": reset_pwd_input.strip()}
+                                                json={"password_nueva": reset_pwd_input.strip()},
+                                                timeout=(5, 15)
                                             )
                                             if r_rst.status_code == 200:
                                                 st.toast(f"Clave restablecida para {u['legajo']}.")
                                                 st.rerun()
                                             else:
-                                                st.error("Error al restablecer.")
-                else:
-                    st.error("Error al obtener la lista de operadores.")
+                                                st.error(extract_api_error(r_rst, "Error al restablecer."))
+                                        except Exception as ex_r:
+                                            st.error(f"Error de conexión: {ex_r}")
             except Exception as ex:
                 st.error(f"Error al conectar con la API: {ex}")

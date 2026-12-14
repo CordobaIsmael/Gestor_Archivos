@@ -160,36 +160,64 @@ def move_directory(src_dir: Path, dest_dir: Path) -> Path:
     return safe_dest
 
 
-def get_mirror_path(path_str: str) -> str:
+def _match_path_prefix(path_norm: str, prefix: str) -> Optional[str]:
+    """
+    Matches `path_norm` against `prefix` (case-insensitive) only on exact match
+    or at a Windows path separator boundary ('\\').
+    Returns the relative remainder (without leading '\\') if matched, else None.
+    """
+    p_upper = path_norm.upper()
+    pref_clean = prefix.rstrip("\\").upper()
+    if p_upper == pref_clean:
+        return ""
+    if p_upper.startswith(pref_clean + "\\"):
+        return path_norm[len(pref_clean) + 1:]
+    return None
+
+
+def _get_known_server_hosts(server_ip: str = None) -> List[str]:
+    """Returns deduplicated storage server host IPs (configured first, legacy fallback second)."""
+    hosts = []
+    for h in [server_ip, getattr(settings, "STORAGE_SERVER_IP", None), "192.168.0.99"]:
+        if h and h not in hosts:
+            hosts.append(h)
+    return hosts
+
+
+def get_mirror_path(path_str: str, server_ip: str = None) -> str:
     r"""
     Translates a physical storage path to the corresponding mirror query path:
-    - \\192.168.0.99\ad_interprovincial_red\2026\... or A:\AD_INTERPROVINCIAL\2026\... -> Q:\2026\...
-    - \\192.168.0.99\ad_otapeya_red\2026\... or A:\AD_OTAPEYA\2026\...                 -> O:\2026\...
+    - \\<host>\ad_interprovincial_red\2026\... or A:\AD_INTERPROVINCIAL\2026\... -> Q:\2026\...
+    - \\<host>\ad_otapeya_red\2026\... or A:\AD_OTAPEYA\2026\...                 -> O:\2026\...
     """
     if not path_str:
         return path_str
-        
+
     p_norm = normalize_unc_path(path_str)
-    p_upper = p_norm.upper()
-    
+    hosts = _get_known_server_hosts(server_ip)
+
+    inter_prefixes = []
+    ota_prefixes = []
+    for host in hosts:
+        inter_prefixes.extend([f"\\\\{host}\\AD_INTERPROVINCIAL_RED", f"\\\\{host}\\AD_INTERPROVINCIAL"])
+        ota_prefixes.extend([f"\\\\{host}\\AD_OTAPEYA_RED", f"\\\\{host}\\AD_OTAPEYA"])
+    inter_prefixes.extend([r"A:\AD_INTERPROVINCIAL", r"Q:\AD_INTERPROVINCIAL"])
+    ota_prefixes.extend([r"A:\AD_OTAPEYA", r"O:\AD_OTAPEYA"])
+
     # Interprovincial mirror in Q:\
-    for prefix in [r"\\192.168.0.99\AD_INTERPROVINCIAL_RED", r"\\192.168.0.99\AD_INTERPROVINCIAL", r"A:\AD_INTERPROVINCIAL", r"Q:\AD_INTERPROVINCIAL"]:
-        if p_upper.startswith(prefix):
-            rel = p_norm[len(prefix):]
-            if not rel.startswith("\\"):
-                rel = "\\" + rel
-            return "Q:" + rel
-            
+    for prefix in inter_prefixes:
+        rel = _match_path_prefix(p_norm, prefix)
+        if rel is not None:
+            return f"Q:\\{rel}" if rel else "Q:\\"
+
     # Otapeya mirror in O:\
-    for prefix in [r"\\192.168.0.99\AD_OTAPEYA_RED", r"\\192.168.0.99\AD_OTAPEYA", r"A:\AD_OTAPEYA", r"O:\AD_OTAPEYA"]:
-        if p_upper.startswith(prefix):
-            rel = p_norm[len(prefix):]
-            if not rel.startswith("\\"):
-                rel = "\\" + rel
-            return "O:" + rel
-            
+    for prefix in ota_prefixes:
+        rel = _match_path_prefix(p_norm, prefix)
+        if rel is not None:
+            return f"O:\\{rel}" if rel else "O:\\"
+
     # If already Q:\... or O:\...
-    if p_upper.startswith("Q:") or p_upper.startswith("O:"):
+    if _match_path_prefix(p_norm, "Q:") is not None or _match_path_prefix(p_norm, "O:") is not None:
         return p_norm
 
     return p_norm
@@ -198,72 +226,81 @@ def get_mirror_path(path_str: str) -> str:
 def get_network_unc_path(path_str: str, server_ip: str = None) -> str:
     r"""
     Converts a local or mirror drive path into a standard Windows SMB network share path (UNC):
-    - Q:\... or A:\AD_INTERPROVINCIAL\... -> \\192.168.0.99\ad_interprovincial_red\...
-    - O:\... or A:\AD_OTAPEYA\...         -> \\192.168.0.99\ad_otapeya_red\...
+    - Q:\... or A:\AD_INTERPROVINCIAL\... -> \\<host>\ad_interprovincial_red\...
+    - O:\... or A:\AD_OTAPEYA\...         -> \\<host>\ad_otapeya_red\...
+    - A:\BASE_GESTOR_ARCHIVOS\...         -> \\<host>\base_gestor_archivos\...
     """
     if not path_str:
         return path_str
-        
+
     p_norm = normalize_unc_path(path_str)
-    p_upper = p_norm.upper()
-    
+
     # If it is already a network share path, return directly
     if p_norm.startswith(r"\\"):
         return p_norm
 
     host = server_ip or getattr(settings, "STORAGE_SERVER_IP", "192.168.0.99")
-    
+
     # Interprovincial:
-    for prefix in [r"A:\AD_INTERPROVINCIAL", r"Q:\AD_INTERPROVINCIAL"]:
-        if p_upper.startswith(prefix):
-            rel = p_norm[len(prefix):].lstrip("\\")
+    for prefix in [r"A:\AD_INTERPROVINCIAL", r"Q:\AD_INTERPROVINCIAL", "Q:"]:
+        rel = _match_path_prefix(p_norm, prefix)
+        if rel is not None:
             return f"\\\\{host}\\ad_interprovincial_red" + (f"\\{rel}" if rel else "")
-    if p_upper.startswith("Q:"):
-        rel = p_norm[2:].lstrip("\\")
-        return f"\\\\{host}\\ad_interprovincial_red" + (f"\\{rel}" if rel else "")
-        
+
     # Otapeya:
-    for prefix in [r"A:\AD_OTAPEYA", r"O:\AD_OTAPEYA"]:
-        if p_upper.startswith(prefix):
-            rel = p_norm[len(prefix):].lstrip("\\")
+    for prefix in [r"A:\AD_OTAPEYA", r"O:\AD_OTAPEYA", "O:"]:
+        rel = _match_path_prefix(p_norm, prefix)
+        if rel is not None:
             return f"\\\\{host}\\ad_otapeya_red" + (f"\\{rel}" if rel else "")
-    if p_upper.startswith("O:"):
-        rel = p_norm[2:].lstrip("\\")
-        return f"\\\\{host}\\ad_otapeya_red" + (f"\\{rel}" if rel else "")
-        
+
+    # Base de datos / Revision compartida:
+    rel = _match_path_prefix(p_norm, r"A:\BASE_GESTOR_ARCHIVOS")
+    if rel is not None:
+        return f"\\\\{host}\\base_gestor_archivos" + (f"\\{rel}" if rel else "")
+
     return p_norm
 
 
-def get_local_server_path(path_str: str) -> str:
+def get_local_server_path(path_str: str, server_ip: str = None) -> str:
     r"""
     Translates a UNC or mirror path back to the physical local drive A:\ on the local server:
-    - \\192.168.0.99\ad_interprovincial_red\... -> A:\AD_INTERPROVINCIAL\...
-    - \\192.168.0.99\ad_otapeya_red\...         -> A:\AD_OTAPEYA\...
-    - \\192.168.0.99\base_gestor_archivos\...    -> A:\BASE_GESTOR_ARCHIVOS\...
-    - Q:\...                                     -> A:\AD_INTERPROVINCIAL\...
-    - O:\...                                     -> A:\AD_OTAPEYA\...
+    - \\<host>\ad_interprovincial_red\... -> A:\AD_INTERPROVINCIAL\...
+    - \\<host>\ad_otapeya_red\...         -> A:\AD_OTAPEYA\...
+    - \\<host>\base_gestor_archivos\...   -> A:\BASE_GESTOR_ARCHIVOS\...
+    - Q:\...                              -> A:\AD_INTERPROVINCIAL\...
+    - O:\...                              -> A:\AD_OTAPEYA\...
     """
     if not path_str:
         return path_str
     p_norm = normalize_unc_path(path_str)
-    p_upper = p_norm.upper()
-    
+    hosts = _get_known_server_hosts(server_ip)
+
+    inter_prefixes = []
+    ota_prefixes = []
+    base_prefixes = []
+    for host in hosts:
+        inter_prefixes.extend([f"\\\\{host}\\AD_INTERPROVINCIAL_RED", f"\\\\{host}\\AD_INTERPROVINCIAL"])
+        ota_prefixes.extend([f"\\\\{host}\\AD_OTAPEYA_RED", f"\\\\{host}\\AD_OTAPEYA"])
+        base_prefixes.append(f"\\\\{host}\\BASE_GESTOR_ARCHIVOS")
+    inter_prefixes.extend([r"Q:\AD_INTERPROVINCIAL", "Q:"])
+    ota_prefixes.extend([r"O:\AD_OTAPEYA", "O:"])
+
     # Interprovincial
-    for prefix in [r"\\192.168.0.99\AD_INTERPROVINCIAL_RED", r"\\192.168.0.99\AD_INTERPROVINCIAL", r"Q:\AD_INTERPROVINCIAL", r"Q:"]:
-        if p_upper.startswith(prefix):
-            rel = p_norm[len(prefix):].lstrip("\\")
+    for prefix in inter_prefixes:
+        rel = _match_path_prefix(p_norm, prefix)
+        if rel is not None:
             return r"A:\AD_INTERPROVINCIAL" + (f"\\{rel}" if rel else "")
-            
+
     # Otapeya
-    for prefix in [r"\\192.168.0.99\AD_OTAPEYA_RED", r"\\192.168.0.99\AD_OTAPEYA", r"O:\AD_OTAPEYA", r"O:"]:
-        if p_upper.startswith(prefix):
-            rel = p_norm[len(prefix):].lstrip("\\")
+    for prefix in ota_prefixes:
+        rel = _match_path_prefix(p_norm, prefix)
+        if rel is not None:
             return r"A:\AD_OTAPEYA" + (f"\\{rel}" if rel else "")
 
-    # Base de datos
-    for prefix in [r"\\192.168.0.99\BASE_GESTOR_ARCHIVOS"]:
-        if p_upper.startswith(prefix):
-            rel = p_norm[len(prefix):].lstrip("\\")
+    # Base de datos / Revision compartida
+    for prefix in base_prefixes:
+        rel = _match_path_prefix(p_norm, prefix)
+        if rel is not None:
             return r"A:\BASE_GESTOR_ARCHIVOS" + (f"\\{rel}" if rel else "")
 
     return p_norm

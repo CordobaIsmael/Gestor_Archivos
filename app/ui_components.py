@@ -14,11 +14,131 @@ from config.settings import (
     SUCURSALES_INTERPROVINCIAL,
     SUCURSALES_OTAPEYA
 )
-from services.file_manager import get_network_unc_path
+from services.file_manager import get_network_unc_path, resolve_accessible_folder
 
 API_URL = settings.API_URL
 
 _fragment = getattr(st, "fragment", getattr(st, "experimental_fragment", lambda fn: fn))
+
+
+@st.cache_resource
+def get_http_session() -> requests.Session:
+    """Reusable HTTP session with TCP keep-alive for faster Streamlit <-> FastAPI communication."""
+    session = requests.Session()
+    return session
+
+
+def extract_api_error(res: requests.Response, fallback: str = "Error desconocido") -> str:
+    """Safely extracts an error message from a FastAPI response without crashing on non-JSON bodies."""
+    try:
+        data = res.json()
+        if isinstance(data, dict) and data.get("detail"):
+            return str(data["detail"])
+    except Exception:
+        pass
+    text = (res.text or "").strip()
+    return text[:300] if text else f"{fallback} (HTTP {res.status_code})"
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def fetch_all_repartos(api_url: str) -> list:
+    res = get_http_session().get(f"{api_url}/api/repartos", timeout=(5, 20))
+    res.raise_for_status()
+    return res.json()
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def fetch_metrics(api_url: str, desde_iso: str = "", hasta_iso: str = "") -> dict:
+    params = {}
+    if desde_iso:
+        params["desde"] = desde_iso
+    if hasta_iso:
+        params["hasta"] = hasta_iso
+    res = get_http_session().get(f"{api_url}/api/metrics", params=params, timeout=(5, 20))
+    res.raise_for_status()
+    return res.json()
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def fetch_sucursales_stats(api_url: str) -> list:
+    res = get_http_session().get(f"{api_url}/api/metrics/sucursales", timeout=(5, 15))
+    res.raise_for_status()
+    return res.json()
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def fetch_faltantes(api_url: str, sucursal: str, desde: int, hasta: int, empresa: str = "") -> dict:
+    params = {"sucursal": sucursal, "desde": int(desde), "hasta": int(hasta)}
+    if empresa:
+        params["empresa"] = empresa
+    res = get_http_session().get(f"{api_url}/api/metrics/faltantes", params=params, timeout=(5, 20))
+    res.raise_for_status()
+    return res.json()
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def fetch_users(api_url: str) -> list:
+    res = get_http_session().get(f"{api_url}/api/auth/users", timeout=(5, 15))
+    res.raise_for_status()
+    return res.json()
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def fetch_reparto_files(api_url: str, rep_id: int) -> list:
+    res = get_http_session().get(f"{api_url}/api/repartos/{rep_id}/files", timeout=(5, 15))
+    res.raise_for_status()
+    return res.json()
+
+
+def invalidate_data_cache():
+    """Clears API data caches after any write/mutation without discarding rendered PDF page images."""
+    for fn in (
+        fetch_all_repartos,
+        fetch_metrics,
+        fetch_sucursales_stats,
+        fetch_faltantes,
+        fetch_users,
+        fetch_reparto_files,
+    ):
+        fn.clear()
+
+
+def get_browser_client_ip() -> str:
+    """Best-effort detection of the browser client IP via Streamlit context."""
+    try:
+        ctx = getattr(st, "context", None)
+        if ctx is not None:
+            ip = getattr(ctx, "ip_address", None)
+            if ip:
+                return str(ip).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def handle_open_reparto_folder(rep_id: int, api_url: str = None):
+    """
+    Requests opening the reparto folder.
+    If the user is on the same PC as the server, opens Windows Explorer locally.
+    If the user is accessing remotely over LAN, shows a copyable UNC network path instead.
+    """
+    target_api = api_url or API_URL
+    client_ip = get_browser_client_ip()
+    params = {"client_ip": client_ip} if client_ip else None
+    try:
+        res_open = get_http_session().post(f"{target_api}/api/repartos/{rep_id}/open", params=params, timeout=(5, 15))
+        if res_open.status_code == 200:
+            payload = res_open.json()
+            if payload.get("status") == "remote":
+                unc_p = payload.get("unc_path", "")
+                st.info("🌐 Estás conectado desde otra PC de la red. Copiá y pegá esta ruta en tu Explorador de Windows (`Win + E`):")
+                st.code(unc_p, language=None)
+            else:
+                st.toast("Carpeta abierta en el Explorador de Archivos.")
+        else:
+            st.error(extract_api_error(res_open, "Error al abrir la carpeta."))
+    except Exception as ex:
+        st.error(f"Error de conexión: {ex}")
 
 
 @st.cache_data(max_entries=128, show_spinner=False)
@@ -38,6 +158,30 @@ def _render_pdf_page_b64(pdf_path_str: str, mtime_ns: int, page_idx: int, dpi: i
         page = doc[safe_idx]
         pix = page.get_pixmap(dpi=dpi)
         return base64.b64encode(pix.tobytes("png")).decode("utf-8")
+    finally:
+        doc.close()
+
+
+@st.cache_data(max_entries=32, show_spinner=False)
+def _fetch_remote_pdf_bytes(api_url: str, rep_id: int, filename: str) -> bytes:
+    from urllib.parse import quote
+    url = f"{api_url}/api/repartos/{rep_id}/files/{quote(filename)}"
+    res = get_http_session().get(url, timeout=(5, 25))
+    res.raise_for_status()
+    return res.content
+
+
+@st.cache_data(max_entries=64, show_spinner=False)
+def _render_pdf_bytes_page_b64(pdf_bytes: bytes, page_idx: int, dpi: int = 160) -> tuple:
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        num_pages = len(doc)
+        if num_pages == 0:
+            return 0, ""
+        safe_idx = max(0, min(page_idx, num_pages - 1))
+        page = doc[safe_idx]
+        pix = page.get_pixmap(dpi=dpi)
+        return num_pages, base64.b64encode(pix.tobytes("png")).decode("utf-8")
     finally:
         doc.close()
 
@@ -523,16 +667,9 @@ def _render_reparto_form_fragment(
         with st.expander("✅ Guías Encontradas"):
             st.write(clean_enc)
     
-    # Button to open the folder in File Explorer
+    # Button to open the folder in File Explorer (or show UNC path if connected remotely)
     if st.button("📂 Abrir Carpeta en Explorador", key=f"open_rev_folder_{rep_id}", on_click=_mark_active, use_container_width=True):
-        try:
-            res_open = requests.post(f"{API_URL}/api/repartos/{rep_id}/open")
-            if res_open.status_code == 200:
-                st.toast("Carpeta abierta en el Explorador.")
-            else:
-                st.error(res_open.json().get("detail", "Error al abrir la carpeta."))
-        except Exception as ex:
-            st.error(f"Error de conexión: {ex}")
+        handle_open_reparto_folder(rep_id, API_URL)
 
     unc_rev_p = get_network_unc_path(reparto.get("ruta_nueva") or reparto.get("ruta_original") or "")
     if unc_rev_p and unc_rev_p != (reparto.get("ruta_nueva") or reparto.get("ruta_original")):
@@ -746,12 +883,13 @@ def _render_reparto_form_fragment(
             }
             
             try:
-                res = requests.post(f"{API_URL}/api/repartos/{rep_id}/resolve", json=payload)
+                res = get_http_session().post(f"{API_URL}/api/repartos/{rep_id}/resolve", json=payload, timeout=(5, 60))
                 if res.status_code == 200:
+                    invalidate_data_cache()
                     st.success("Carpeta organizada y guardada con éxito.")
                     on_resolve_callback()
                 else:
-                    st.error(f"Error al procesar: {res.json().get('detail', 'Unknown error')}")
+                    st.error(f"Error al procesar: {extract_api_error(res, 'Error desconocido')}")
             except Exception as e:
                 st.error(f"Error de conexión con el servidor: {e}")
 
@@ -782,34 +920,52 @@ def _render_reparto_form_fragment(
                         "usuario_legajo": current_user.get("legajo") if current_user else None,
                         "motivo": motivo_anul.strip() if motivo_anul else "Anulado para re-escaneo"
                     }
-                    res_a = requests.post(f"{API_URL}/api/repartos/{rep_id}/anular", json=payload_anul)
+                    res_a = get_http_session().post(f"{API_URL}/api/repartos/{rep_id}/anular", json=payload_anul, timeout=(5, 30))
                     if res_a.status_code == 200:
+                        invalidate_data_cache()
                         st.toast(f"✅ Reparto #{reparto.get('nro_reparto') or rep_id} anulado y eliminado del disco.")
                         on_resolve_callback()
                     else:
-                        st.error(res_a.json().get("detail", "Error al anular reparto."))
+                        st.error(extract_api_error(res_a, "Error al anular reparto."))
                 except Exception as ex_an:
                     st.error(f"Error de conexión: {ex_an}")
 
 
 @_fragment
 def _render_reparto_pdf_fragment(rep_id: int, folder_path_str: str):
-    """Isolated fragment for the right-column PDF viewer so switching PDFs/pages never reloads the page or form."""
-    folder_path = Path(folder_path_str)
+    """
+    Isolated fragment for the right-column PDF viewer so switching PDFs/pages never reloads the page or form.
+    Resolves across local disk, network shares (UNC/A:\\), and falls back to backend API streaming for multi-PC access.
+    """
+    from urllib.parse import quote
     st.markdown("##### 📄 Visor de PDF")
     
-    # Scan for PDF files in the revision directory
+    # 1. Try resolving accessible folder on disk / shared network drive
+    resolved_dir = resolve_accessible_folder(folder_path_str, estado="EN_REVISION") if folder_path_str else None
     pdf_files = []
-    if folder_path.exists() and folder_path.is_dir():
-        pdf_files = sorted(list(folder_path.glob("*.pdf")), key=lambda p: p.name)
-        
-    if not pdf_files:
-        st.warning("No se encontraron archivos PDF en esta carpeta.")
+    if resolved_dir and resolved_dir.exists() and resolved_dir.is_dir():
+        pdf_files = sorted(list(resolved_dir.glob("*.pdf")), key=lambda p: p.name)
+    
+    use_api_fallback = False
+    if pdf_files:
+        pdf_options = {p.name: p for p in pdf_files}
+        pdf_names = list(pdf_options.keys())
+    else:
+        # 2. Fallback: fetch file list from backend API (for remote/multi-PC scenarios)
+        pdf_options = {}
+        pdf_names = []
+        try:
+            api_files = fetch_reparto_files(API_URL, rep_id)
+            pdf_names = [f["name"] for f in api_files if f.get("name")]
+            use_api_fallback = len(pdf_names) > 0
+        except Exception:
+            pass
+
+    if not pdf_names:
+        st.warning("No se encontraron archivos PDF accesibles en esta carpeta.")
         return
 
     # File selector with up/down quick navigation arrows
-    pdf_options = {p.name: p for p in pdf_files}
-    pdf_names = list(pdf_options.keys())
     sel_key = f"pdf_sel_{rep_id}"
     page_key = f"pdf_page_{rep_id}"
 
@@ -878,38 +1034,55 @@ def _render_reparto_pdf_fragment(rep_id: int, folder_path_str: str):
             help="PDF siguiente"
         )
     
-    selected_pdf_path = pdf_options[selected_pdf_name]
-    
-    # Direct full-tab link in Chrome
+    # Direct full-tab link in Chrome (URL-encoded for safety)
     st.markdown(
-        f"<a href='{API_URL}/api/repartos/{rep_id}/files/{selected_pdf_name}' target='_blank' style='display:inline-block; margin-bottom: 8px; font-size: 0.85rem; color: #3b82f6; text-decoration: none; font-weight: bold;'>🔗 Abrir este PDF en pestaña completa de Chrome</a>",
+        f"<a href='{API_URL}/api/repartos/{rep_id}/files/{quote(selected_pdf_name)}' target='_blank' style='display:inline-block; margin-bottom: 8px; font-size: 0.85rem; color: #3b82f6; text-decoration: none; font-weight: bold;'>🔗 Abrir este PDF en pestaña completa de Chrome</a>",
         unsafe_allow_html=True
     )
     
     try:
-        mtime_ns = selected_pdf_path.stat().st_mtime_ns
-        num_pages = _get_pdf_page_count(str(selected_pdf_path), mtime_ns)
-        
-        # Page selection controls
-        if num_pages > 1:
-            if page_key in st.session_state and st.session_state[page_key] > num_pages:
-                st.session_state[page_key] = 1
-            page_num = st.number_input(
-                f"Página (1-{num_pages}):",
-                min_value=1,
-                max_value=num_pages,
-                value=1,
-                key=page_key,
-                on_change=_on_page_change
-            )
-        else:
-            page_num = 1
+        if not use_api_fallback:
+            selected_pdf_path = pdf_options[selected_pdf_name]
+            mtime_ns = selected_pdf_path.stat().st_mtime_ns
+            num_pages = _get_pdf_page_count(str(selected_pdf_path), mtime_ns)
             
-        # Render page to PNG bytes (cached for instant switching without jitter)
-        b64_img = _render_pdf_page_b64(str(selected_pdf_path), mtime_ns, page_num - 1, dpi=160)
+            if num_pages > 1:
+                if page_key in st.session_state and st.session_state[page_key] > num_pages:
+                    st.session_state[page_key] = 1
+                page_num = st.number_input(
+                    f"Página (1-{num_pages}):",
+                    min_value=1,
+                    max_value=num_pages,
+                    value=1,
+                    key=page_key,
+                    on_change=_on_page_change
+                )
+            else:
+                page_num = 1
+                
+            b64_img = _render_pdf_page_b64(str(selected_pdf_path), mtime_ns, page_num - 1, dpi=160)
+        else:
+            pdf_bytes = _fetch_remote_pdf_bytes(API_URL, rep_id, selected_pdf_name)
+            cur_page = st.session_state.get(page_key, 1)
+            num_pages, b64_img = _render_pdf_bytes_page_b64(pdf_bytes, cur_page - 1, dpi=160)
+            if num_pages > 1:
+                if page_key in st.session_state and st.session_state[page_key] > num_pages:
+                    st.session_state[page_key] = 1
+                page_num = st.number_input(
+                    f"Página (1-{num_pages}):",
+                    min_value=1,
+                    max_value=num_pages,
+                    value=1,
+                    key=page_key,
+                    on_change=_on_page_change
+                )
+                if page_num != cur_page:
+                    _, b64_img = _render_pdf_bytes_page_b64(pdf_bytes, page_num - 1, dpi=160)
         
-        # Display the interactive pan & zoom viewer
-        render_interactive_pdf_viewer(b64_img, height=580)
+        if b64_img:
+            render_interactive_pdf_viewer(b64_img, height=580)
+        else:
+            st.warning("El archivo PDF no contiene páginas visibles.")
         
     except Exception as pdf_err:
         st.error(f"Error al abrir o renderizar el PDF: {pdf_err}")
@@ -917,8 +1090,9 @@ def _render_reparto_pdf_fragment(rep_id: int, folder_path_str: str):
 
 def render_reparto_row(reparto: dict, on_resolve_callback, salida_path=None, modo_historico=False, current_user=None):
     """Renders an interactive manual editor and PDF viewer inside a collapsible container for Revision items."""
-    folder_path = Path(reparto['ruta_nueva'])
-    folder_name = folder_path.name
+    raw_folder = reparto.get('ruta_nueva') or reparto.get('ruta_original') or ""
+    folder_path = Path(raw_folder) if raw_folder else Path("Sin_Ruta")
+    folder_name = folder_path.name or f"Reparto_{reparto['id']}"
     
     # Only keep THIS specific reparto expanded if the user explicitly interacted with it
     is_active = (st.session_state.get("active_revision_id") == reparto['id'])
@@ -1010,39 +1184,31 @@ def render_metrics_tab(current_user: dict, api_url: str):
         with c_custom2:
             hasta = st.date_input("Hasta:", value=today, key="metrics_hasta")
 
-    # Fetch data from API
-    params = {}
-    if desde:
-        params["desde"] = desde.isoformat()
-    if hasta:
-        params["hasta"] = hasta.isoformat()
+    # Fetch metrics data (cached for 30s)
+    desde_iso = desde.isoformat() if desde else ""
+    hasta_iso = hasta.isoformat() if hasta else ""
 
     try:
-        res = requests.get(f"{api_url}/api/metrics", params=params, timeout=10)
-        if res.status_code == 200:
-            m_data = res.json()
-        else:
-            st.error(f"Error al obtener métricas del servidor: {res.text}")
-            return
+        m_data = fetch_metrics(api_url, desde_iso, hasta_iso)
     except Exception as ex:
-        st.error(f"Error de conexión con el backend: {ex}")
+        st.error(f"Error al obtener métricas del servidor: {ex}")
         return
 
-    # Export PDF button in c_btn
+    # Export PDF button in c_btn (lazy on-demand PDF generation on click, no rerun)
     with c_btn:
         st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
         label_filt = periodo_opcion if periodo_opcion != "Rango Personalizado" else f"{desde} a {hasta}"
-        pdf_bytes = generate_metrics_pdf(
-            m_data, 
-            filter_label=label_filt,
-            admin_name=user_name,
-            user_role=user_role_label
-        )
         st.download_button(
             label="📥 Exportar PDF",
-            data=pdf_bytes,
+            data=lambda: generate_metrics_pdf(
+                m_data,
+                filter_label=label_filt,
+                admin_name=user_name,
+                user_role=user_role_label
+            ),
             file_name=f"reporte_metricas_{today.strftime('%Y%m%d')}.pdf",
             mime="application/pdf",
+            on_click="ignore",
             use_container_width=True,
             type="primary",
             help="Descargar informe oficial de gestión en formato PDF para presentación o auditoría."
@@ -1280,66 +1446,78 @@ def render_metrics_tab(current_user: dict, api_url: str):
         "**más bajo** y el **más alto** registrado en cada sucursal de forma 100% independiente."
     )
 
-    # 1. Fetch available sucursales with their min and max
+    # 1. Fetch available sucursales with their min and max (cached 30s)
     try:
-        r_sucs = requests.get(f"{api_url}/api/metrics/sucursales", timeout=10)
-        sucs_stats = r_sucs.json() if r_sucs.status_code == 200 else []
+        sucs_stats = fetch_sucursales_stats(api_url)
     except Exception:
         sucs_stats = []
 
     if not sucs_stats:
-        st.info("No hay sucursales con repartos registrados para analizar.")
+        st.info("No hay sucursales con repartos organizados registrados para analizar.")
     else:
-        # Create sucursal options
-        suc_map = {s["codigo"]: s for s in sucs_stats}
-        suc_options = [s["codigo"] for s in sucs_stats]
+        # Create (empresa, sucursal) options so shared sucursales like NQ never collide
+        suc_map = {}
+        suc_options = []
+        for s in sucs_stats:
+            emp_code = s.get("empresa") or ""
+            key = s.get("key") or (f"{emp_code}|{s['codigo']}" if emp_code else s["codigo"])
+            suc_map[key] = s
+            suc_options.append(key)
         
         c_sel_suc, c_desde, c_hasta, c_pdf = st.columns([2, 1.2, 1.2, 1.8])
         
         with c_sel_suc:
-            selected_suc_code = st.selectbox(
-                "🏢 Seleccionar Sucursal a Auditar:",
+            selected_suc_key = st.selectbox(
+                "🏢 Seleccionar Empresa / Sucursal a Auditar:",
                 options=suc_options,
-                format_func=lambda x: f"{x} - {suc_map[x]['nombre']} ({suc_map[x]['total_repartos']} digitalizados)",
+                format_func=lambda k: (
+                    f"{suc_map[k].get('empresa') + ' — ' if suc_map[k].get('empresa') else ''}"
+                    f"{suc_map[k]['codigo']} ({suc_map[k]['nombre']}) [{suc_map[k]['total_repartos']} org.]"
+                ),
                 key="sel_suc_faltantes"
             )
 
-        current_suc_info = suc_map[selected_suc_code]
-        min_auto = current_suc_info["min_reparto"]
-        max_auto = current_suc_info["max_reparto"]
+        current_suc_info = suc_map[selected_suc_key]
+        selected_suc_code = current_suc_info["codigo"]
+        selected_empresa = current_suc_info.get("empresa")
+        safe_key = selected_suc_key.replace("|", "_")
+        min_auto = max(1, int(current_suc_info["min_reparto"]))
+        max_auto = max(min_auto, int(current_suc_info["max_reparto"]))
 
         with c_desde:
             input_desde = st.number_input(
                 "Reparto Desde (Mín):",
                 min_value=1,
-                value=int(min_auto),
+                value=min_auto,
                 step=1,
-                key=f"num_desde_{selected_suc_code}",
+                key=f"num_desde_{safe_key}",
                 help="Por defecto se toma el reparto más bajo detectado en la base de datos."
             )
+
+        hasta_key = f"num_hasta_{safe_key}"
+        if hasta_key in st.session_state and st.session_state[hasta_key] < int(input_desde):
+            st.session_state[hasta_key] = int(input_desde)
+        default_hasta = max(int(input_desde), max_auto)
 
         with c_hasta:
             input_hasta = st.number_input(
                 "Reparto Hasta (Máx):",
                 min_value=int(input_desde),
-                value=int(max_auto),
+                value=default_hasta,
                 step=1,
-                key=f"num_hasta_{selected_suc_code}",
+                key=hasta_key,
                 help="Por defecto se toma el reparto más alto detectado en la base de datos."
             )
 
-        # Query faltantes for this sucursal & range
+        # Query faltantes for this (empresa, sucursal) & range (cached 30s)
         try:
-            r_falt = requests.get(
-                f"{api_url}/api/metrics/faltantes",
-                params={
-                    "sucursal": selected_suc_code,
-                    "desde": int(input_desde),
-                    "hasta": int(input_hasta)
-                },
-                timeout=15
+            falt_data = fetch_faltantes(
+                api_url,
+                sucursal=selected_suc_code,
+                desde=int(input_desde),
+                hasta=int(input_hasta),
+                empresa=selected_empresa or ""
             )
-            falt_data = r_falt.json() if r_falt.status_code == 200 else None
         except Exception as ex_f:
             st.error(f"Error al calcular repartos faltantes: {ex_f}")
             falt_data = None
@@ -1347,16 +1525,18 @@ def render_metrics_tab(current_user: dict, api_url: str):
         if falt_data:
             with c_pdf:
                 st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-                pdf_falt_bytes = generate_missing_repartos_pdf(
-                    falt_data,
-                    admin_name=user_name,
-                    user_role=user_role_label
-                )
+                emp_btn_lbl = f"{selected_empresa} - " if selected_empresa else ""
+                emp_file_slug = f"{selected_empresa}_" if selected_empresa else ""
                 st.download_button(
-                    label=f"📥 Exportar Faltantes PDF ({selected_suc_code})",
-                    data=pdf_falt_bytes,
-                    file_name=f"faltantes_{selected_suc_code}_{input_desde}_{input_hasta}.pdf",
+                    label=f"📥 Exportar Faltantes PDF ({emp_btn_lbl}{selected_suc_code})",
+                    data=lambda: generate_missing_repartos_pdf(
+                        falt_data,
+                        admin_name=user_name,
+                        user_role=user_role_label
+                    ),
+                    file_name=f"faltantes_{emp_file_slug}{selected_suc_code}_{input_desde}_{input_hasta}.pdf",
                     mime="application/pdf",
+                    on_click="ignore",
                     use_container_width=True,
                     type="primary",
                     help="Descargar reporte oficial con el detalle de todos los tramos de repartos faltantes."
@@ -1501,42 +1681,42 @@ def render_metrics_tab(current_user: dict, api_url: str):
         if btn_audit_year:
             with st.spinner("Auditando integridad física y base de datos (Último Año - 365 días)..."):
                 try:
-                    r_aud = requests.post(f"{api_url}/api/metrics/audit/run", params={"dias_atras": 365}, timeout=90)
+                    r_aud = get_http_session().post(f"{api_url}/api/metrics/audit/run", params={"dias_atras": 365}, timeout=(5, 120))
                     if r_aud.status_code == 200:
                         st.session_state["audit_results"] = r_aud.json()
                         st.session_state["audit_scope_label"] = "ultimo_ano"
                         st.toast("Auditoría del último año completada con éxito.")
                     else:
-                        st.error(f"Error al ejecutar auditoría: {r_aud.text}")
+                        st.error(f"Error al ejecutar auditoría: {extract_api_error(r_aud)}")
                 except Exception as ex_a:
                     st.error(f"Error de conexión con el backend: {ex_a}")
 
         if btn_audit_total:
             with st.spinner("Auditando integridad física y base de datos (Histórico Completo)..."):
                 try:
-                    r_aud = requests.post(f"{api_url}/api/metrics/audit/run", timeout=90)
+                    r_aud = get_http_session().post(f"{api_url}/api/metrics/audit/run", timeout=(5, 180))
                     if r_aud.status_code == 200:
                         st.session_state["audit_results"] = r_aud.json()
                         st.session_state["audit_scope_label"] = "historico_completo"
                         st.toast("Auditoría histórica completa completada con éxito.")
                     else:
-                        st.error(f"Error al ejecutar auditoría: {r_aud.text}")
+                        st.error(f"Error al ejecutar auditoría: {extract_api_error(r_aud)}")
                 except Exception as ex_a:
                     st.error(f"Error de conexión con el backend: {ex_a}")
 
         audit_res = st.session_state.get("audit_results")
         if audit_res:
             with c_audit_pdf:
-                pdf_aud_bytes = generate_audit_report_pdf(
-                    audit_res,
-                    admin_name=user_name
-                )
                 scope_prefix = st.session_state.get("audit_scope_label", "auditoria")
                 st.download_button(
                     label="📥 Descargar Informe en PDF",
-                    data=pdf_aud_bytes,
+                    data=lambda: generate_audit_report_pdf(
+                        audit_res,
+                        admin_name=user_name
+                    ),
                     file_name=f"auditoria_integridad_{scope_prefix}_{today.strftime('%Y%m%d')}.pdf",
                     mime="application/pdf",
+                    on_click="ignore",
                     use_container_width=True,
                     type="primary",
                     help="Descargar el informe oficial en PDF detallando todas las irregularidades encontradas."

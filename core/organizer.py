@@ -1,13 +1,16 @@
 from pathlib import Path
 from sqlalchemy.orm import Session
+from sqlalchemy import func
 from datetime import date
 from typing import List, Dict, Any
 import os
+import shutil
 
 from config.settings import settings, validate_nro_reparto_digits, is_valid_sucursal_for_empresa, SUCURSALES_INTERPROVINCIAL, SUCURSALES_OTAPEYA
 from models.database import Reparto, Usuario
+from services.db import commit_with_retry
 from services.pdf_reader import PDFReader
-from services.file_manager import move_directory, get_organized_path, get_mirror_path
+from services.file_manager import move_directory, get_organized_path, get_mirror_path, resolve_accessible_folder
 
 def find_folders_with_pdfs(root_path: Path) -> List[Path]:
     """
@@ -157,35 +160,34 @@ def process_incoming_folders(
                 has_missing_guias = False
                 has_unsigned_guias = False
 
-        # Check if this reparto was already organized previously (duplicate detection)
-        is_duplicate = False
-        duplicate_reason = None
-        if metadata_found and metadata_found.get("sucursal") and metadata_found.get("nro_reparto"):
-            suc_chk = metadata_found["sucursal"].upper().strip()
-            num_chk = metadata_found["nro_reparto"].strip()
-            existing_rep = db.query(Reparto).filter(
-                Reparto.sucursal == suc_chk,
-                Reparto.nro_reparto == num_chk,
-                Reparto.estado == "ORGANIZADO"
-            ).first()
-            if existing_rep:
-                is_duplicate = True
-                op_info = existing_rep.usuario_legajo or "S/A"
-                fecha_info = existing_rep.fecha.isoformat() if existing_rep.fecha else "S/F"
-                duplicate_reason = f"POSIBLE DUPLICADO: El reparto {suc_chk}_{num_chk} ya fue organizado previamente (Operador: {op_info}, Fecha: {fecha_info})."
+        # Extract and normalize empresa / sucursal / nro_reparto BEFORE duplicate detection
+        emp_ext = metadata_found.get("empresa").upper().strip() if (metadata_found and metadata_found.get("empresa")) else None
+        suc_ext = metadata_found.get("sucursal").upper().strip() if (metadata_found and metadata_found.get("sucursal")) else None
+        num_ext = metadata_found.get("nro_reparto").strip() if (metadata_found and metadata_found.get("nro_reparto")) else None
 
-        # Check if the detected sucursal is officially valid for this specific empresa
-        emp_ext = metadata_found.get("empresa") if metadata_found else None
-        suc_ext = metadata_found.get("sucursal") if metadata_found else None
-        num_ext = metadata_found.get("nro_reparto") if metadata_found else None
-
-        # Otapeya normalization if BB or CF was read
+        # Otapeya normalization if BB or CF was read (must run before duplicate check)
         if emp_ext == "OTAPEYA" and suc_ext:
             if suc_ext == "BB":
                 suc_ext = "CC"
             elif suc_ext == "CF":
                 suc_ext = "BA"
             metadata_found["sucursal"] = suc_ext
+
+        # Check if this reparto was already organized previously (duplicate detection segregated by empresa)
+        is_duplicate = False
+        duplicate_reason = None
+        if emp_ext and suc_ext and num_ext:
+            existing_rep = db.query(Reparto).filter(
+                func.upper(Reparto.empresa) == emp_ext,
+                func.upper(Reparto.sucursal) == suc_ext,
+                Reparto.nro_reparto == num_ext,
+                Reparto.estado == "ORGANIZADO"
+            ).first()
+            if existing_rep:
+                is_duplicate = True
+                op_info = existing_rep.usuario_legajo or "S/A"
+                fecha_info = existing_rep.fecha.isoformat() if existing_rep.fecha else "S/F"
+                duplicate_reason = f"POSIBLE DUPLICADO: El reparto {emp_ext} {suc_ext}_{num_ext} ya fue organizado previamente (Operador: {op_info}, Fecha: {fecha_info})."
 
         is_valid_sucursal = is_valid_sucursal_for_empresa(emp_ext, suc_ext) if (emp_ext and suc_ext) else False
 
@@ -194,26 +196,19 @@ def process_incoming_folders(
 
         # If a complete Hoja de Reparto was found with all metadata, valid sucursal, valid digits, no missing guias, no unsigned guias, AND NOT a duplicate
         if (metadata_found and 
-            metadata_found["empresa"] and 
+            emp_ext and 
             metadata_found["fecha"] and 
             is_valid_sucursal and 
-            metadata_found["nro_reparto"] and
+            num_ext and
             is_valid_nro_digits and
             not has_missing_guias and
             not has_unsigned_guias and
             not is_duplicate):
             
-            empresa = metadata_found["empresa"]
-            sucursal = metadata_found["sucursal"]
-            nro_reparto = metadata_found["nro_reparto"]
+            empresa = emp_ext
+            sucursal = suc_ext
+            nro_reparto = num_ext
 
-            # Enforce Otapeya sucursal rules: Bahia is CC, Capital is BA
-            if empresa == "OTAPEYA":
-                if sucursal == "BB":
-                    sucursal = "CC"
-                elif sucursal == "CF":
-                    sucursal = "BA"
-            
             dest_path = get_organized_path(
                 empresa=empresa,
                 fecha=metadata_found["fecha"],
@@ -222,6 +217,7 @@ def process_incoming_folders(
                 base_salida=custom_salida
             )
             
+            final_dest = None
             try:
                 final_dest = move_directory(folder, dest_path)
                 
@@ -251,16 +247,33 @@ def process_incoming_folders(
                     motivo_revision=None
                 )
                 db.add(reparto_db)
-                db.commit()
+                commit_with_retry(db)
                 db.refresh(reparto_db)
                 
                 results["organizados"].append(reparto_db.to_dict())
                 print(f"Successfully organized: {folder.name} -> {final_dest}")
                 
             except Exception as e:
-                # If moving failed, send to revision
-                print(f"Error moving organized folder {folder.name}: {e}")
-                send_to_revision(folder, db, results, metadata_found, original_path_str, guias_encontradas_str, guias_faltantes_str, guias_sin_firma_str, guias_no_entregadas_str, usuario_id, usuario_legajo, motivo_revision=f"Error al mover carpeta: {e}")
+                db.rollback()
+                print(f"Error organizing folder {folder.name}: {e}")
+                # Keep disk & DB in sync: if directory was already moved to Salida, revert or move that actual path to Revision
+                folder_for_revision = folder
+                if final_dest is not None and final_dest.exists():
+                    try:
+                        folder.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(final_dest), str(folder))
+                        print(f"Rollback físico exitoso: {final_dest} -> {folder}")
+                        folder_for_revision = folder
+                    except Exception as revert_err:
+                        print(f"No se pudo revertir {final_dest} a {folder}: {revert_err}. Se enviará {final_dest} a Revisión.")
+                        folder_for_revision = final_dest
+                if folder_for_revision.exists():
+                    send_to_revision(
+                        folder_for_revision, db, results, metadata_found, original_path_str,
+                        guias_encontradas_str, guias_faltantes_str, guias_sin_firma_str,
+                        guias_no_entregadas_str, usuario_id, usuario_legajo,
+                        motivo_revision=f"Error al organizar / guardar en BD: {e}"
+                    )
                 
         else:
             # Metadata missing, invalid sucursal, invalid digits, missing guias, unsigned guias or duplicate -> Move to REVISION
@@ -298,8 +311,9 @@ def send_to_revision(
     usuario_legajo: str = None,
     motivo_revision: str = None
 ):
-    """Helper to move a folder to REVISION and log it in the database."""
-    dest_path = Path(settings.REVISION) / folder_path.name
+    """Helper to move a folder to REVISION (shared when central storage is online) and log it in the database."""
+    dest_path = settings.get_effective_revision_dir() / folder_path.name
+    final_dest = None
     try:
         final_dest = move_directory(folder_path, dest_path)
         
@@ -343,7 +357,7 @@ def send_to_revision(
             motivo_revision=motivo_revision
         )
         db.add(reparto_db)
-        db.commit()
+        commit_with_retry(db)
         db.refresh(reparto_db)
         
         results["revision"].append(reparto_db.to_dict())
@@ -351,6 +365,14 @@ def send_to_revision(
     except Exception as e:
         print(f"Error moving folder {folder_path.name} to REVISION: {e}")
         db.rollback()
+        # Revert physical move if DB commit failed so folder is not orphaned
+        if final_dest is not None and final_dest.exists() and not folder_path.exists():
+            try:
+                folder_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(final_dest), str(folder_path))
+                print(f"Rollback físico de Revisión exitoso: {final_dest} -> {folder_path}")
+            except Exception as rev_err:
+                print(f"No se pudo revertir carpeta de Revisión {final_dest}: {rev_err}")
 
 def resolve_revision_folder(
     reparto_id: int, 
@@ -418,10 +440,11 @@ def resolve_revision_folder(
             f"Requiere como mínimo {req_min} dígitos numéricos (se ingresaron: {act_dig})."
         )
     
-    # Check if this reparto code already exists in organized repartos
+    # Check if this reparto code already exists in organized repartos (segregated by empresa)
     existing_dup = db.query(Reparto).filter(
         Reparto.id != reparto_id,
-        Reparto.sucursal == sucursal_clean,
+        func.upper(Reparto.empresa) == empresa_clean,
+        func.upper(Reparto.sucursal) == sucursal_clean,
         Reparto.nro_reparto == num_clean,
         Reparto.estado == "ORGANIZADO"
     ).first()
@@ -430,16 +453,16 @@ def resolve_revision_folder(
         op_code = existing_dup.usuario_legajo or "S/A"
         fecha_dup = existing_dup.fecha.isoformat() if existing_dup.fecha else "S/F"
         raise ValueError(
-            f"DUPLICADO_DETECTADO: Ya existe un reparto organizado con el código '{sucursal_clean}_{num_clean}' "
+            f"DUPLICADO_DETECTADO: Ya existe un reparto organizado de {empresa_clean} con el código '{sucursal_clean}_{num_clean}' "
             f"(Operador: {op_code}, Fecha: {fecha_dup}). "
             f"Verifica el número o tilda la opción para permitir guardar como duplicado."
         )
 
     is_marked_dup = bool(existing_dup and permitir_duplicado)
 
-    src_path = Path(reparto.ruta_nueva)
-    if not src_path.exists():
-        raise FileNotFoundError(f"Source folder in Revision does not exist: {src_path}")
+    src_path = resolve_accessible_folder(reparto.ruta_nueva, reparto.estado) if reparto.ruta_nueva else None
+    if not src_path:
+        raise FileNotFoundError(f"Source folder in Revision does not exist or is not accessible from this PC: {reparto.ruta_nueva}")
         
     # Re-evaluate guias completeness using the PDFs in src_path before we move it
     pdf_files = list(src_path.glob("*.pdf"))
@@ -493,10 +516,10 @@ def resolve_revision_folder(
         guias_sin_firma_str = ",".join(sin_firma_acc) if sin_firma_acc else None
 
     dest_path = get_organized_path(
-        empresa=empresa,
+        empresa=empresa_clean,
         fecha=fecha_obj,
-        sucursal=sucursal,
-        nro_reparto=nro_reparto,
+        sucursal=sucursal_clean,
+        nro_reparto=num_clean,
         base_salida=custom_salida
     )
     
@@ -505,44 +528,55 @@ def resolve_revision_folder(
     
     # Rename organized files
     try:
-        rename_organized_files(final_dest, sucursal, nro_reparto)
+        rename_organized_files(final_dest, sucursal_clean, num_clean)
     except Exception as re_err:
         print(f"Error renaming organized files: {re_err}")
     
-    # Update DB record
-    reparto.empresa = empresa
-    reparto.fecha = fecha_obj
-    reparto.sucursal = sucursal
-    reparto.nro_reparto = nro_reparto
-    final_dest_str = str(final_dest.resolve())
-    reparto.ruta_nueva = final_dest_str
-    reparto.ruta_espejo = get_mirror_path(final_dest_str)
-    reparto.estado = "ORGANIZADO"
-    reparto.guias_encontradas = guias_encontradas_str
-    reparto.guias_faltantes = guias_faltantes_str
-    reparto.guias_sin_firma = guias_sin_firma_str
-    reparto.guias_no_entregadas = guias_no_entregadas_str
-    reparto.es_duplicado = is_marked_dup
-    reparto.motivo_revision = None
-    
-    if usuario_id:
-        reparto.usuario_id = usuario_id
-    if usuario_legajo:
-        reparto.usuario_legajo = usuario_legajo
-    
-    import json
-    if resolucion_guias_faltantes:
-        reparto.resolucion_guias_faltantes = json.dumps(resolucion_guias_faltantes)
-    else:
-        reparto.resolucion_guias_faltantes = None
+    # Update DB record (with rollback + physical revert on commit failure)
+    try:
+        reparto.empresa = empresa_clean
+        reparto.fecha = fecha_obj
+        reparto.sucursal = sucursal_clean
+        reparto.nro_reparto = num_clean
+        final_dest_str = str(final_dest.resolve())
+        reparto.ruta_nueva = final_dest_str
+        reparto.ruta_espejo = get_mirror_path(final_dest_str)
+        reparto.estado = "ORGANIZADO"
+        reparto.guias_encontradas = guias_encontradas_str
+        reparto.guias_faltantes = guias_faltantes_str
+        reparto.guias_sin_firma = guias_sin_firma_str
+        reparto.guias_no_entregadas = guias_no_entregadas_str
+        reparto.es_duplicado = is_marked_dup
+        reparto.motivo_revision = None
+        
+        if usuario_id:
+            reparto.usuario_id = usuario_id
+        if usuario_legajo:
+            reparto.usuario_legajo = usuario_legajo
+        
+        import json
+        if resolucion_guias_faltantes:
+            reparto.resolucion_guias_faltantes = json.dumps(resolucion_guias_faltantes)
+        else:
+            reparto.resolucion_guias_faltantes = None
 
-    if resolucion_guias_sin_firma:
-        reparto.resolucion_guias_sin_firma = json.dumps(resolucion_guias_sin_firma)
-    else:
-        reparto.resolucion_guias_sin_firma = None
-    
-    db.commit()
-    db.refresh(reparto)
+        if resolucion_guias_sin_firma:
+            reparto.resolucion_guias_sin_firma = json.dumps(resolucion_guias_sin_firma)
+        else:
+            reparto.resolucion_guias_sin_firma = None
+        
+        commit_with_retry(db)
+        db.refresh(reparto)
+    except Exception:
+        db.rollback()
+        if final_dest.exists() and not src_path.exists():
+            try:
+                src_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(final_dest), str(src_path))
+                print(f"Rollback físico de resolución exitoso: {final_dest} -> {src_path}")
+            except Exception as rev_err:
+                print(f"Error revirtiendo carpeta tras fallo de BD: {rev_err}")
+        raise
     
     print(f"Manually resolved Reparto #{reparto_id}: moved to {final_dest}")
     return reparto.to_dict()
@@ -644,41 +678,64 @@ def return_reparto_to_revision(db: Session, reparto_id: int, usuario_id: int = N
     reparto = db.query(Reparto).filter(Reparto.id == reparto_id).first()
     if not reparto:
         raise ValueError(f"No se encontró el reparto con ID {reparto_id}")
+    if reparto.estado != "ORGANIZADO":
+        raise ValueError(f"El reparto #{reparto_id} no está en estado ORGANIZADO (estado actual: {reparto.estado}).")
         
-    src_path = Path(reparto.ruta_nueva)
-    if not src_path.exists():
-        if reparto.ruta_original and Path(reparto.ruta_original).exists():
-            src_path = Path(reparto.ruta_original)
-        else:
-            raise FileNotFoundError(f"No se encontró la carpeta física en el disco: {reparto.ruta_nueva}")
+    # Resolve folder across local drive A:\, mirror Q:\ / O:\, or UNC network share
+    src_path = resolve_accessible_folder(reparto.ruta_nueva, reparto.estado) if reparto.ruta_nueva else None
+    if not src_path and reparto.ruta_original:
+        src_path = resolve_accessible_folder(reparto.ruta_original, "EN_REVISION")
+    if not src_path:
+        raise FileNotFoundError(f"No se encontró la carpeta física accesible en disco o red: {reparto.ruta_nueva}")
 
-    # Destination in Revision folder
+    # Destination in Revision folder (shared when central storage is online)
     folder_base_name = f"{reparto.sucursal or 'REV'}_{reparto.nro_reparto or reparto.id}"
-    dest_path = Path(settings.REVISION) / folder_base_name
+    dest_path = settings.get_effective_revision_dir() / folder_base_name
     
     # Safely move directory
     final_dest = move_directory(src_path, dest_path)
-    
-    # Try cleaning up empty parent folders in Salida
+
+    # Protected roots so parent cleanup never deletes storage roots
+    protected_roots = {
+        Path(settings.ENTRADA).resolve(),
+        Path(settings.SALIDA).resolve(),
+        Path(settings.REVISION).resolve(),
+        Path(settings.DIR_BASE_DATOS).resolve(),
+        Path(settings.DIR_INTERPROVINCIAL).resolve(),
+        Path(settings.DIR_OTAPEYA).resolve(),
+    }
+
+    # Update DB record (with rollback + physical revert on commit failure)
+    try:
+        reparto.estado = "EN_REVISION"
+        reparto.ruta_nueva = str(final_dest.resolve())
+        reparto.ruta_espejo = None
+        reparto.motivo_revision = "Devuelto manualmente a revisión para corrección de datos"
+        
+        commit_with_retry(db)
+        db.refresh(reparto)
+    except Exception:
+        db.rollback()
+        if final_dest.exists() and not src_path.exists():
+            try:
+                src_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(final_dest), str(src_path))
+                print(f"Rollback físico al devolver a revisión exitoso: {final_dest} -> {src_path}")
+            except Exception as rev_err:
+                print(f"Error revirtiendo devolución a revisión: {rev_err}")
+        raise
+
+    # Try cleaning up empty parent folders in Salida only AFTER DB commit succeeded
     try:
         curr = src_path.parent
         for _ in range(5):
-            if curr.exists() and not any(curr.iterdir()):
+            if curr.resolve() not in protected_roots and curr.exists() and not any(curr.iterdir()):
                 curr.rmdir()
                 curr = curr.parent
             else:
                 break
     except Exception as cleanup_err:
         print(f"Warning cleaning empty parent folders: {cleanup_err}")
-
-    # Update DB record
-    reparto.estado = "EN_REVISION"
-    reparto.ruta_nueva = str(final_dest.resolve())
-    reparto.ruta_espejo = None
-    reparto.motivo_revision = "Devuelto manualmente a revisión para corrección de datos"
-    
-    db.commit()
-    db.refresh(reparto)
     
     print(f"Reparto #{reparto_id} returned to revision: moved to {final_dest}")
     return reparto.to_dict()
@@ -709,16 +766,21 @@ def anular_y_borrar_reparto(
         raise ValueError(f"No se encontró el reparto con ID {reparto_id}")
 
     # Protected root directories that must NEVER be deleted
+    srv_ip = getattr(settings, "STORAGE_SERVER_IP", "192.168.0.99")
     protected_roots = {
         Path(settings.ENTRADA).resolve(),
         Path(settings.SALIDA).resolve(),
         Path(settings.REVISION).resolve(),
         Path(settings.DIR_BASE_DATOS).resolve(),
+        Path(settings.DIR_REVISION_COMPARTIDA).resolve(),
         Path(settings.DIR_INTERPROVINCIAL).resolve(),
         Path(settings.DIR_OTAPEYA).resolve(),
         Path(r"A:\AD_INTERPROVINCIAL"),
         Path(r"A:\AD_OTAPEYA"),
         Path(r"A:\BASE_GESTOR_ARCHIVOS"),
+        Path(rf"\\{srv_ip}\ad_interprovincial_red"),
+        Path(rf"\\{srv_ip}\ad_otapeya_red"),
+        Path(rf"\\{srv_ip}\base_gestor_archivos"),
         Path(r"\\192.168.0.99\ad_interprovincial_red"),
         Path(r"\\192.168.0.99\ad_otapeya_red"),
         Path(r"\\192.168.0.99\base_gestor_archivos"),
