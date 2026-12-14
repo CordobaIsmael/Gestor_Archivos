@@ -1,4 +1,5 @@
 from sqlalchemy import create_engine, event
+from sqlalchemy.pool import NullPool
 from sqlalchemy.orm import sessionmaker, Session
 from config.settings import settings, is_network_server_available
 from models.database import Base
@@ -27,34 +28,40 @@ elif db_url.startswith("sqlite:///"):
 
 # Determine connect_args based on DB type (SQLite needs check_same_thread=False and timeout for network drives)
 connect_args = {}
+engine_kwargs = {}
 if db_url.startswith("sqlite"):
     connect_args["check_same_thread"] = False
     connect_args["timeout"] = 30
+    is_shared_sqlite = (not using_local_fallback) and (
+        settings.STORAGE_SERVER_IP in db_url
+        or db_url.startswith("sqlite://///")
+        or "BASE_GESTOR_ARCHIVOS" in db_url.upper()
+    )
+    if is_shared_sqlite:
+        # Release Windows SMB / shared-drive file handles immediately after each session
+        # instead of holding idle pooled connections across multiple PCs.
+        engine_kwargs["poolclass"] = NullPool
+    else:
+        engine_kwargs["pool_pre_ping"] = True
 
 engine = create_engine(
     db_url,
     connect_args=connect_args,
-    pool_pre_ping=True
+    **engine_kwargs
 )
 
 if db_url.startswith("sqlite"):
-    is_smb_db = settings.STORAGE_SERVER_IP in db_url or db_url.startswith("sqlite://///")
-
     @event.listens_for(engine, "connect")
     def _configure_sqlite_connection(dbapi_conn, connection_record):
         cursor = dbapi_conn.cursor()
         try:
-            # Wait up to 30s on lock contention across multi-PC access
+            # ONLY per-connection, non-locking PRAGMAs here.
+            # Never run PRAGMA journal_mode on connect: it acquires an exclusive file lock
+            # and fails with 'database is locked' on multi-PC SMB shares.
             cursor.execute("PRAGMA busy_timeout = 30000")
-            # DELETE journal mode is the safest for SQLite over SMB/CIFS network shares
-            # (WAL mode can corrupt databases when accessed across multiple Windows SMB clients)
-            if is_smb_db:
-                cursor.execute("PRAGMA journal_mode = DELETE")
-                cursor.execute("PRAGMA synchronous = FULL")
-            else:
-                cursor.execute("PRAGMA journal_mode = WAL")
-                cursor.execute("PRAGMA synchronous = NORMAL")
             cursor.execute("PRAGMA foreign_keys = ON")
+        except Exception:
+            pass
         finally:
             cursor.close()
 
@@ -78,6 +85,18 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 def init_db():
     """Create all tables in the database."""
     from sqlalchemy import text
+
+    # Best-effort: if a shared SQLite DB was previously left in WAL mode, revert to DELETE
+    # once at startup (never on every connection, and never fail startup if busy).
+    if db_url.startswith("sqlite"):
+        try:
+            with engine.connect() as conn:
+                cur_mode = (conn.execute(text("PRAGMA journal_mode")).scalar() or "").lower()
+                if cur_mode == "wal":
+                    conn.execute(text("PRAGMA journal_mode = DELETE"))
+        except Exception as e:
+            print(f"Note: Could not check/change SQLite journal_mode (DB busy, continuing): {e}")
+
     Base.metadata.create_all(bind=engine)
     
     # Try adding columns to existing repartos table (schema migrations)
