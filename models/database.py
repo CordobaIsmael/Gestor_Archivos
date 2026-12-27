@@ -64,6 +64,7 @@ class Reparto(Base):
     # Operator / User attribution
     usuario_id = Column(Integer, ForeignKey('usuarios.id'), nullable=True)
     usuario_legajo = Column(String(50), nullable=True)
+    cantidad_paginas = Column(Integer, nullable=True, default=0)
 
     def to_dict(self):
         return {
@@ -89,5 +90,6 @@ class Reparto(Base):
             "motivo_anulacion": self.motivo_anulacion,
             "usuario_id": self.usuario_id,
             "usuario_legajo": self.usuario_legajo,
+            "cantidad_paginas": self.cantidad_paginas or 0,
             "fecha_procesamiento": self.fecha_procesamiento.isoformat() if self.fecha_procesamiento else None
         }

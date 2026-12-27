@@ -31,6 +31,8 @@ def get_metrics_summary(
     total_procesados = len(all_repartos)
     organizados = sum(1 for r in all_repartos if r.estado == 'ORGANIZADO')
     en_revision = sum(1 for r in all_repartos if r.estado == 'EN_REVISION')
+    total_paginas = sum((r.cantidad_paginas or 0) for r in all_repartos)
+    repartos_sin_paginas = sum(1 for r in all_repartos if not (r.cantidad_paginas or 0))
     tasa_ocr_exito = round((organizados / total_procesados * 100), 1) if total_procesados > 0 else 100.0
 
     today = date.today()
@@ -38,28 +40,46 @@ def get_metrics_summary(
     start_of_month = today.replace(day=1)
 
     # Context counters (Overall recent activity, excluding ANULADO)
-    hoy_procesados = db.query(Reparto).filter(
+    hoy_row = db.query(
+        func.count(Reparto.id),
+        func.coalesce(func.sum(Reparto.cantidad_paginas), 0)
+    ).filter(
         Reparto.estado != 'ANULADO',
         func.date(Reparto.fecha_procesamiento) == today
-    ).count()
-    semana_procesados = db.query(Reparto).filter(
+    ).first()
+    hoy_procesados = int(hoy_row[0] or 0)
+    hoy_paginas = int(hoy_row[1] or 0)
+
+    semana_row = db.query(
+        func.count(Reparto.id),
+        func.coalesce(func.sum(Reparto.cantidad_paginas), 0)
+    ).filter(
         Reparto.estado != 'ANULADO',
         func.date(Reparto.fecha_procesamiento) >= start_of_week
-    ).count()
-    mes_procesados = db.query(Reparto).filter(
+    ).first()
+    semana_procesados = int(semana_row[0] or 0)
+    semana_paginas = int(semana_row[1] or 0)
+
+    mes_row = db.query(
+        func.count(Reparto.id),
+        func.coalesce(func.sum(Reparto.cantidad_paginas), 0)
+    ).filter(
         Reparto.estado != 'ANULADO',
         func.date(Reparto.fecha_procesamiento) >= start_of_month
-    ).count()
+    ).first()
+    mes_procesados = int(mes_row[0] or 0)
+    mes_paginas = int(mes_row[1] or 0)
 
     # Operator lookup mapping
     users = db.query(Usuario).all()
     users_by_legajo = {u.legajo: u for u in users}
 
-    # Aggregate TODAY counts per operator (excluding ANULADO)
+    # Aggregate TODAY counts and pages per operator (excluding ANULADO)
     hoy_op_records = db.query(
         Reparto.usuario_legajo,
         Reparto.estado,
-        func.count(Reparto.id)
+        func.count(Reparto.id),
+        func.coalesce(func.sum(Reparto.cantidad_paginas), 0)
     ).filter(
         Reparto.estado != 'ANULADO',
         func.date(Reparto.fecha_procesamiento) == today
@@ -69,21 +89,23 @@ def get_metrics_summary(
     ).all()
 
     hoy_stats_by_legajo: Dict[str, Dict[str, int]] = {}
-    for leg, est, cnt in hoy_op_records:
+    for leg, est, cnt, pags in hoy_op_records:
         leg_str = leg if leg else "S/A"
         if leg_str not in hoy_stats_by_legajo:
-            hoy_stats_by_legajo[leg_str] = {"total": 0, "organizados": 0, "en_revision": 0}
+            hoy_stats_by_legajo[leg_str] = {"total": 0, "organizados": 0, "en_revision": 0, "paginas": 0}
         hoy_stats_by_legajo[leg_str]["total"] += cnt
+        hoy_stats_by_legajo[leg_str]["paginas"] += int(pags or 0)
         if est == 'ORGANIZADO':
             hoy_stats_by_legajo[leg_str]["organizados"] += cnt
         elif est == 'EN_REVISION':
             hoy_stats_by_legajo[leg_str]["en_revision"] += cnt
 
-    # Aggregate THIS WEEK counts per operator (excluding ANULADO)
+    # Aggregate THIS WEEK counts and pages per operator (excluding ANULADO)
     semana_op_records = db.query(
         Reparto.usuario_legajo,
         Reparto.estado,
-        func.count(Reparto.id)
+        func.count(Reparto.id),
+        func.coalesce(func.sum(Reparto.cantidad_paginas), 0)
     ).filter(
         Reparto.estado != 'ANULADO',
         func.date(Reparto.fecha_procesamiento) >= start_of_week
@@ -93,11 +115,12 @@ def get_metrics_summary(
     ).all()
 
     semana_stats_by_legajo: Dict[str, Dict[str, int]] = {}
-    for leg, est, cnt in semana_op_records:
+    for leg, est, cnt, pags in semana_op_records:
         leg_str = leg if leg else "S/A"
         if leg_str not in semana_stats_by_legajo:
-            semana_stats_by_legajo[leg_str] = {"total": 0, "organizados": 0, "en_revision": 0}
+            semana_stats_by_legajo[leg_str] = {"total": 0, "organizados": 0, "en_revision": 0, "paginas": 0}
         semana_stats_by_legajo[leg_str]["total"] += cnt
+        semana_stats_by_legajo[leg_str]["paginas"] += int(pags or 0)
         if est == 'ORGANIZADO':
             semana_stats_by_legajo[leg_str]["organizados"] += cnt
         elif est == 'EN_REVISION':
@@ -116,16 +139,21 @@ def get_metrics_summary(
                 "total_procesados": 0,
                 "organizados": 0,
                 "en_revision": 0,
+                "total_paginas": 0,
                 "hoy_procesados": 0,
                 "hoy_organizados": 0,
                 "hoy_en_revision": 0,
+                "hoy_paginas": 0,
                 "semana_procesados": 0,
                 "semana_organizados": 0,
                 "semana_en_revision": 0,
+                "semana_paginas": 0,
                 "tasa_ocr_exito": 100.0,
-                "porcentaje_participacion": 0.0
+                "porcentaje_participacion": 0.0,
+                "porcentaje_paginas": 0.0
             }
         operators_data[leg]["total_procesados"] += 1
+        operators_data[leg]["total_paginas"] += int(r.cantidad_paginas or 0)
         if r.estado == 'ORGANIZADO':
             operators_data[leg]["organizados"] += 1
         elif r.estado == 'EN_REVISION':
@@ -141,26 +169,32 @@ def get_metrics_summary(
                 "total_procesados": 0,
                 "organizados": 0,
                 "en_revision": 0,
+                "total_paginas": 0,
                 "hoy_procesados": 0,
                 "hoy_organizados": 0,
                 "hoy_en_revision": 0,
+                "hoy_paginas": 0,
                 "semana_procesados": 0,
                 "semana_organizados": 0,
                 "semana_en_revision": 0,
+                "semana_paginas": 0,
                 "tasa_ocr_exito": 100.0,
-                "porcentaje_participacion": 0.0
+                "porcentaje_participacion": 0.0,
+                "porcentaje_paginas": 0.0
             }
 
     # Populate today and week counters for each operator
     for leg, op_info in operators_data.items():
-        h_info = hoy_stats_by_legajo.get(leg, {"total": 0, "organizados": 0, "en_revision": 0})
-        s_info = semana_stats_by_legajo.get(leg, {"total": 0, "organizados": 0, "en_revision": 0})
+        h_info = hoy_stats_by_legajo.get(leg, {"total": 0, "organizados": 0, "en_revision": 0, "paginas": 0})
+        s_info = semana_stats_by_legajo.get(leg, {"total": 0, "organizados": 0, "en_revision": 0, "paginas": 0})
         op_info["hoy_procesados"] = h_info["total"]
         op_info["hoy_organizados"] = h_info["organizados"]
         op_info["hoy_en_revision"] = h_info["en_revision"]
+        op_info["hoy_paginas"] = h_info["paginas"]
         op_info["semana_procesados"] = s_info["total"]
         op_info["semana_organizados"] = s_info["organizados"]
         op_info["semana_en_revision"] = s_info["en_revision"]
+        op_info["semana_paginas"] = s_info["paginas"]
         
         tot_op = op_info["total_procesados"]
         org_op = op_info["organizados"]
@@ -172,23 +206,57 @@ def get_metrics_summary(
             round((op["total_procesados"] / total_procesados * 100), 1)
             if total_procesados > 0 else 0.0
         )
-    operadores_list.sort(key=lambda x: (x["total_procesados"], x["organizados"]), reverse=True)
+        op["porcentaje_paginas"] = (
+            round((op["total_paginas"] / total_paginas * 100), 1)
+            if total_paginas > 0 else 0.0
+        )
+    operadores_list.sort(key=lambda x: (x["total_procesados"], x["total_paginas"], x["organizados"]), reverse=True)
 
-    # Daily chronological evolution
-    daily_groups: Dict[str, Dict[str, int]] = {}
+    # Daily chronological evolution + Per-person per-day breakdown
+    daily_groups: Dict[str, Dict[str, Any]] = {}
+    person_day_groups: Dict[tuple, Dict[str, Any]] = {}
     for r in all_repartos:
         f_str = r.fecha_procesamiento.strftime("%Y-%m-%d") if r.fecha_procesamiento else "Sin Fecha"
+        pags = int(r.cantidad_paginas or 0)
         if f_str not in daily_groups:
-            daily_groups[f_str] = {"fecha": f_str, "total": 0, "organizados": 0, "revision": 0}
+            daily_groups[f_str] = {"fecha": f_str, "total": 0, "organizados": 0, "revision": 0, "paginas": 0}
         daily_groups[f_str]["total"] += 1
+        daily_groups[f_str]["paginas"] += pags
         if r.estado == 'ORGANIZADO':
             daily_groups[f_str]["organizados"] += 1
         elif r.estado == 'EN_REVISION':
             daily_groups[f_str]["revision"] += 1
 
+        leg = r.usuario_legajo if r.usuario_legajo else "S/A"
+        pd_key = (f_str, leg)
+        if pd_key not in person_day_groups:
+            u_obj = users_by_legajo.get(leg)
+            op_nombre = u_obj.nombre if u_obj else ("Sin Asignar" if leg == "S/A" else f"Legajo {leg}")
+            person_day_groups[pd_key] = {
+                "fecha": f_str,
+                "legajo": leg,
+                "nombre": op_nombre,
+                "repartos": 0,
+                "organizados": 0,
+                "en_revision": 0,
+                "paginas": 0
+            }
+        person_day_groups[pd_key]["repartos"] += 1
+        person_day_groups[pd_key]["paginas"] += pags
+        if r.estado == 'ORGANIZADO':
+            person_day_groups[pd_key]["organizados"] += 1
+        elif r.estado == 'EN_REVISION':
+            person_day_groups[pd_key]["en_revision"] += 1
+
     evolucion_diaria = sorted(list(daily_groups.values()), key=lambda x: x["fecha"])
+    paginas_por_persona_dia = sorted(
+        list(person_day_groups.values()),
+        key=lambda x: (x["fecha"], x["paginas"], x["repartos"]),
+        reverse=True
+    )
     dias_activos = len(evolucion_diaria)
     promedio_diario = round(total_procesados / dias_activos, 1) if dias_activos > 0 else 0.0
+    promedio_paginas_diario = round(total_paginas / dias_activos, 1) if dias_activos > 0 else 0.0
 
     # Sucursales distribution
     sucursales_dict: Dict[str, int] = {}
@@ -216,17 +284,71 @@ def get_metrics_summary(
         "total_procesados": total_procesados,
         "organizados": organizados,
         "en_revision": en_revision,
+        "total_paginas": total_paginas,
+        "repartos_sin_paginas": repartos_sin_paginas,
         "tasa_ocr_exito": tasa_ocr_exito,
         "hoy_procesados": hoy_procesados,
+        "hoy_paginas": hoy_paginas,
         "semana_procesados": semana_procesados,
+        "semana_paginas": semana_paginas,
         "mes_procesados": mes_procesados,
+        "mes_paginas": mes_paginas,
         "dias_activos": dias_activos,
         "promedio_diario": promedio_diario,
+        "promedio_paginas_diario": promedio_paginas_diario,
         "operadores": operadores_list,
         "operadores_dict": {str(op["legajo"]): op for op in operadores_list},
         "evolucion_diaria": evolucion_diaria,
+        "paginas_por_persona_dia": paginas_por_persona_dia,
         "sucursales": sucursales_list,
         "empresas": empresas_list
+    }
+
+
+def backfill_repartos_page_counts(db: Session) -> Dict[str, int]:
+    """
+    Populates cantidad_paginas for existing non-ANULADO repartos that have 0/NULL page counts
+    by counting pages across all PDFs in their accessible folder on disk/network.
+    """
+    from services.pdf_reader import PDFReader
+    from services.db import commit_with_retry
+    from sqlalchemy import or_
+
+    pending = db.query(Reparto).filter(
+        Reparto.estado != 'ANULADO',
+        or_(Reparto.cantidad_paginas.is_(None), Reparto.cantidad_paginas == 0)
+    ).all()
+
+    evaluados = len(pending)
+    actualizados = 0
+    sin_acceso = 0
+    paginas_sumadas = 0
+    batch_dirty = 0
+
+    for r in pending:
+        folder_ref = r.ruta_nueva or r.ruta_espejo or r.ruta_original
+        resolved = resolve_accessible_folder(folder_ref, r.estado) if folder_ref else None
+        if not resolved:
+            sin_acceso += 1
+            continue
+        pages = PDFReader.count_folder_pdf_pages(resolved)
+        if pages > 0:
+            r.cantidad_paginas = pages
+            actualizados += 1
+            paginas_sumadas += pages
+            batch_dirty += 1
+            if batch_dirty >= 25:
+                commit_with_retry(db)
+                batch_dirty = 0
+
+    if batch_dirty > 0:
+        commit_with_retry(db)
+
+    return {
+        "evaluados": evaluados,
+        "actualizados": actualizados,
+        "sin_acceso": sin_acceso,
+        "paginas_sumadas": paginas_sumadas
     }
 
 
@@ -338,23 +460,27 @@ def generate_metrics_pdf(
     tot = metrics_data.get("total_procesados", 0)
     org = metrics_data.get("organizados", 0)
     rev = metrics_data.get("en_revision", 0)
+    tot_pags = metrics_data.get("total_paginas", 0)
     eff = metrics_data.get("tasa_ocr_exito", 100.0)
     hoy = metrics_data.get("hoy_procesados", 0)
+    hoy_pags = metrics_data.get("hoy_paginas", 0)
     sem = metrics_data.get("semana_procesados", 0)
+    sem_pags = metrics_data.get("semana_paginas", 0)
     prom = metrics_data.get("promedio_diario", 0)
+    prom_pags = metrics_data.get("promedio_paginas_diario", 0)
 
     kpi_cards = [
         [
-            Paragraph(f"<font size=15 color='#2563eb'><b>{tot}</b></font><br/><font size=7.5 color='#64748b'>TOTAL DIGITALIZADOS</font>", ParagraphStyle('KPI', alignment=1)),
+            Paragraph(f"<font size=15 color='#2563eb'><b>{tot:,}</b></font><br/><font size=7.5 color='#64748b'>TOTAL REPARTOS</font>", ParagraphStyle('KPI', alignment=1)),
+            Paragraph(f"<font size=15 color='#7c3aed'><b>{tot_pags:,}</b></font><br/><font size=7.5 color='#64748b'>TOTAL PÁGINAS</font>", ParagraphStyle('KPI', alignment=1)),
             Paragraph(f"<font size=15 color='#16a34a'><b>{eff}%</b></font><br/><font size=7.5 color='#64748b'>ÉXITO AUTOMÁTICO OCR</font>", ParagraphStyle('KPI', alignment=1)),
-            Paragraph(f"<font size=15 color='#10b981'><b>{org}</b></font><br/><font size=7.5 color='#64748b'>ORGANIZADOS DIRECTOS</font>", ParagraphStyle('KPI', alignment=1)),
-            Paragraph(f"<font size=15 color='#f59e0b'><b>{rev}</b></font><br/><font size=7.5 color='#64748b'>EN REVISIÓN</font>", ParagraphStyle('KPI', alignment=1)),
+            Paragraph(f"<font size=15 color='#f59e0b'><b>{rev:,}</b></font><br/><font size=7.5 color='#64748b'>EN REVISIÓN</font>", ParagraphStyle('KPI', alignment=1)),
         ],
         [
-            Paragraph(f"<font size=11 color='#0f172a'><b>{hoy}</b></font><br/><font size=7.5 color='#64748b'>DIGITALIZADOS HOY</font>", ParagraphStyle('KPI', alignment=1)),
-            Paragraph(f"<font size=11 color='#0f172a'><b>{sem}</b></font><br/><font size=7.5 color='#64748b'>ESTA SEMANA</font>", ParagraphStyle('KPI', alignment=1)),
-            Paragraph(f"<font size=11 color='#0f172a'><b>{prom}</b></font><br/><font size=7.5 color='#64748b'>PROMEDIO DIARIO</font>", ParagraphStyle('KPI', alignment=1)),
-            Paragraph(f"<font size=11 color='#0f172a'><b>{len(metrics_data.get('operadores', []))}</b></font><br/><font size=7.5 color='#64748b'>OPERADORES REGISTRADOS</font>", ParagraphStyle('KPI', alignment=1)),
+            Paragraph(f"<font size=10.5 color='#0f172a'><b>{hoy:,} rep. / {hoy_pags:,} págs.</b></font><br/><font size=7.5 color='#64748b'>DIGITALIZADO HOY</font>", ParagraphStyle('KPI', alignment=1)),
+            Paragraph(f"<font size=10.5 color='#0f172a'><b>{sem:,} rep. / {sem_pags:,} págs.</b></font><br/><font size=7.5 color='#64748b'>ESTA SEMANA</font>", ParagraphStyle('KPI', alignment=1)),
+            Paragraph(f"<font size=10.5 color='#0f172a'><b>{prom} rep. / {prom_pags} págs.</b></font><br/><font size=7.5 color='#64748b'>PROMEDIO DIARIO</font>", ParagraphStyle('KPI', alignment=1)),
+            Paragraph(f"<font size=10.5 color='#0f172a'><b>{org:,} org. / {len(metrics_data.get('operadores', []))} ops.</b></font><br/><font size=7.5 color='#64748b'>ORGANIZADOS / EQUIPO</font>", ParagraphStyle('KPI', alignment=1)),
         ]
     ]
     kpi_table = Table(kpi_cards, colWidths=[135, 135, 135, 135])
@@ -376,10 +502,10 @@ def generate_metrics_pdf(
         Paragraph("<b>Legajo</b>", cell_header),
         Paragraph("<b>Operador</b>", cell_header),
         Paragraph("<b>Rol</b>", cell_header),
-        Paragraph("<b>Total Procesados</b>", cell_header),
-        Paragraph("<b>Organizados</b>", cell_header),
-        Paragraph("<b>En Revisión</b>", cell_header),
-        Paragraph("<b>% Participación</b>", cell_header),
+        Paragraph("<b>Repartos</b>", cell_header),
+        Paragraph("<b>Páginas</b>", cell_header),
+        Paragraph("<b>Org. / Rev.</b>", cell_header),
+        Paragraph("<b>% Repartos</b>", cell_header),
     ]
     op_rows = [op_headers]
     for op in metrics_data.get("operadores", []):
@@ -387,16 +513,16 @@ def generate_metrics_pdf(
             Paragraph(str(op.get("legajo", "-")), cell_bold),
             Paragraph(str(op.get("nombre", "-")), cell_regular),
             Paragraph(str(op.get("rol", "-")), cell_regular),
-            Paragraph(str(op.get("total_procesados", 0)), cell_bold),
-            Paragraph(str(op.get("organizados", 0)), cell_regular),
-            Paragraph(str(op.get("en_revision", 0)), cell_regular),
+            Paragraph(f"{op.get('total_procesados', 0):,}", cell_bold),
+            Paragraph(f"{op.get('total_paginas', 0):,}", cell_bold),
+            Paragraph(f"{op.get('organizados', 0)} / {op.get('en_revision', 0)}", cell_regular),
             Paragraph(f"{op.get('porcentaje_participacion', 0)}%", cell_bold),
         ])
 
     if len(op_rows) == 1:
         op_rows.append([Paragraph("No se registraron operaciones en este período.", cell_regular)] + [Paragraph("", cell_regular)]*6)
 
-    op_table = Table(op_rows, colWidths=[55, 145, 65, 75, 65, 65, 70])
+    op_table = Table(op_rows, colWidths=[50, 140, 65, 65, 75, 75, 70])
     op_table.setStyle(TableStyle([
         ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#1e293b')),
         ('BOX', (0,0), (-1,-1), 1, colors.HexColor('#cbd5e1')),
@@ -414,9 +540,10 @@ def generate_metrics_pdf(
     story.append(Paragraph("3. Desglose Cronológico de Digitalización (Días Recientes)", section_title))
     hist_headers = [
         Paragraph("<b>Fecha</b>", cell_header),
-        Paragraph("<b>Total Procesados</b>", cell_header),
-        Paragraph("<b>Organizados con Éxito</b>", cell_header),
-        Paragraph("<b>Enviados a Revisión</b>", cell_header),
+        Paragraph("<b>Repartos</b>", cell_header),
+        Paragraph("<b>Páginas</b>", cell_header),
+        Paragraph("<b>Organizados</b>", cell_header),
+        Paragraph("<b>En Revisión</b>", cell_header),
         Paragraph("<b>Tasa Éxito OCR</b>", cell_header),
     ]
     hist_rows = [hist_headers]
@@ -424,21 +551,23 @@ def generate_metrics_pdf(
     daily_items.reverse()
     for d in daily_items:
         t_d = d.get("total", 0)
+        p_d = d.get("paginas", 0)
         o_d = d.get("organizados", 0)
         r_d = d.get("revision", 0)
         eff_d = round((o_d / t_d * 100), 1) if t_d > 0 else 100.0
         hist_rows.append([
             Paragraph(str(d.get("fecha", "-")), cell_bold),
-            Paragraph(str(t_d), cell_regular),
-            Paragraph(str(o_d), cell_regular),
-            Paragraph(str(r_d), cell_regular),
+            Paragraph(f"{t_d:,}", cell_regular),
+            Paragraph(f"{p_d:,}", cell_bold),
+            Paragraph(f"{o_d:,}", cell_regular),
+            Paragraph(f"{r_d:,}", cell_regular),
             Paragraph(f"{eff_d}%", cell_bold),
         ])
 
     if len(hist_rows) == 1:
-        hist_rows.append([Paragraph("Sin registros diarios en este período.", cell_regular)] + [Paragraph("", cell_regular)]*4)
+        hist_rows.append([Paragraph("Sin registros diarios en este período.", cell_regular)] + [Paragraph("", cell_regular)]*5)
 
-    hist_table = Table(hist_rows, colWidths=[110, 110, 110, 105, 105])
+    hist_table = Table(hist_rows, colWidths=[95, 85, 90, 90, 90, 90])
     hist_table.setStyle(TableStyle([
         ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#334155')),
         ('BOX', (0,0), (-1,-1), 1, colors.HexColor('#cbd5e1')),
@@ -450,6 +579,48 @@ def generate_metrics_pdf(
         ('RIGHTPADDING', (0,0), (-1,-1), 6),
     ]))
     story.append(hist_table)
+    story.append(Spacer(1, 14))
+
+    # 4. Páginas y Repartos Escaneados por Persona y por Día
+    story.append(Paragraph("4. Páginas y Repartos Escaneados por Persona y por Día", section_title))
+    pd_headers = [
+        Paragraph("<b>Fecha</b>", cell_header),
+        Paragraph("<b>Legajo</b>", cell_header),
+        Paragraph("<b>Operador</b>", cell_header),
+        Paragraph("<b>Repartos</b>", cell_header),
+        Paragraph("<b>Páginas Escaneadas</b>", cell_header),
+        Paragraph("<b>Prom. Págs/Rep.</b>", cell_header),
+    ]
+    pd_rows = [pd_headers]
+    person_day_items = metrics_data.get("paginas_por_persona_dia", [])[:60]
+    for item in person_day_items:
+        reps_i = item.get("repartos", 0)
+        pags_i = item.get("paginas", 0)
+        prom_i = round(pags_i / reps_i, 1) if reps_i > 0 else 0.0
+        pd_rows.append([
+            Paragraph(str(item.get("fecha", "-")), cell_bold),
+            Paragraph(str(item.get("legajo", "-")), cell_regular),
+            Paragraph(str(item.get("nombre", "-")), cell_regular),
+            Paragraph(f"{reps_i:,}", cell_regular),
+            Paragraph(f"{pags_i:,}", cell_bold),
+            Paragraph(f"{prom_i}", cell_regular),
+        ])
+
+    if len(pd_rows) == 1:
+        pd_rows.append([Paragraph("Sin registros por persona y día en este período.", cell_regular)] + [Paragraph("", cell_regular)]*5)
+
+    pd_table = Table(pd_rows, colWidths=[85, 65, 145, 75, 95, 75], repeatRows=1)
+    pd_table.setStyle(TableStyle([
+        ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#1e293b')),
+        ('BOX', (0,0), (-1,-1), 1, colors.HexColor('#cbd5e1')),
+        ('INNERGRID', (0,0), (-1,-1), 0.5, colors.HexColor('#e2e8f0')),
+        ('ROWBACKGROUNDS', (0,1), (-1,-1), [colors.white, colors.HexColor('#f8fafc')]),
+        ('TOPPADDING', (0,0), (-1,-1), 4),
+        ('BOTTOMPADDING', (0,0), (-1,-1), 4),
+        ('LEFTPADDING', (0,0), (-1,-1), 6),
+        ('RIGHTPADDING', (0,0), (-1,-1), 6),
+    ]))
+    story.append(pd_table)
     story.append(Spacer(1, 14))
 
     # Footer
@@ -895,16 +1066,9 @@ def run_integrity_audit(db: Session, dias_atras: Optional[int] = None) -> Dict[s
     unidades_estado_str = " • ".join(drives_status_list) if drives_status_list else "Sin unidades específicas"
 
     for r in records:
-        p_master = Path(r.ruta_nueva) if r.ruta_nueva else None
-        p_mirror = Path(r.ruta_espejo) if r.ruta_espejo else None
-        
-        folder_found = None
-        if p_master and p_master.exists():
-            folder_found = p_master
-        elif p_mirror and p_mirror.exists():
-            folder_found = p_mirror
-        else:
-            folder_found = resolve_accessible_folder(r.ruta_nueva or r.ruta_espejo, r.estado)
+        folder_found = resolve_accessible_folder(r.ruta_nueva or r.ruta_espejo, r.estado)
+        if not folder_found and r.ruta_espejo and r.ruta_espejo != r.ruta_nueva:
+            folder_found = resolve_accessible_folder(r.ruta_espejo, r.estado)
 
         rep_codigo = f"{r.sucursal or 'S/D'}_{r.nro_reparto or 'S/N'}"
         f_iso = r.fecha.isoformat() if r.fecha else (r.fecha_procesamiento.strftime("%Y-%m-%d") if r.fecha_procesamiento else "S/F")

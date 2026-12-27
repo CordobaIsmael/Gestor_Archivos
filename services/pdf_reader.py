@@ -556,3 +556,17 @@ class PDFReader:
             print(f"Error analyzing signature on {pdf_path.name}: {e}")
             result["details"] = f"Error: {e}"
             return result
+
+    @classmethod
+    def count_folder_pdf_pages(cls, folder_path: Path) -> int:
+        """Counts the total number of pages across all PDF files directly inside a folder."""
+        total_pages = 0
+        if not folder_path or not folder_path.exists() or not folder_path.is_dir():
+            return 0
+        for pdf_path in folder_path.glob("*.pdf"):
+            try:
+                with fitz.open(pdf_path) as doc:
+                    total_pages += len(doc)
+            except Exception as e:
+                print(f"Error counting pages in {pdf_path.name}: {e}")
+        return total_pages

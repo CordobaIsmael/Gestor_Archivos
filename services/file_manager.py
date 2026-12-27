@@ -186,32 +186,34 @@ def _get_known_server_hosts(server_ip: str = None) -> List[str]:
 
 def get_mirror_path(path_str: str, server_ip: str = None) -> str:
     r"""
-    Translates a physical storage path to the corresponding mirror query path:
-    - \\<host>\ad_interprovincial_red\2026\... or A:\AD_INTERPROVINCIAL\2026\... -> Q:\2026\...
-    - \\<host>\ad_otapeya_red\2026\... or A:\AD_OTAPEYA\2026\...                 -> O:\2026\...
+    Translates a physical storage path (from ANY host/IP or drive A:\) to the corresponding
+    read-only mirror query path:
+    - \\<any_host>\ad_interprovincial_red\2026\... or A:\AD_INTERPROVINCIAL\2026\... -> Q:\2026\...
+    - \\<any_host>\ad_otapeya_red\2026\... or A:\AD_OTAPEYA\2026\...                 -> O:\2026\...
     """
     if not path_str:
         return path_str
 
     p_norm = normalize_unc_path(path_str)
-    hosts = _get_known_server_hosts(server_ip)
 
-    inter_prefixes = []
-    ota_prefixes = []
-    for host in hosts:
-        inter_prefixes.extend([f"\\\\{host}\\AD_INTERPROVINCIAL_RED", f"\\\\{host}\\AD_INTERPROVINCIAL"])
-        ota_prefixes.extend([f"\\\\{host}\\AD_OTAPEYA_RED", f"\\\\{host}\\AD_OTAPEYA"])
-    inter_prefixes.extend([r"A:\AD_INTERPROVINCIAL", r"Q:\AD_INTERPROVINCIAL"])
-    ota_prefixes.extend([r"A:\AD_OTAPEYA", r"O:\AD_OTAPEYA"])
+    # Match ANY UNC server host/IP pointing to Interprovincial or Otapeya shares
+    m_unc = re.match(r"^\\\\[^\\]+\\([^\\]+)(?:\\(.*))?$", p_norm, re.IGNORECASE)
+    if m_unc:
+        share = m_unc.group(1).upper()
+        rel = (m_unc.group(2) or "").lstrip("\\")
+        if share in ("AD_INTERPROVINCIAL_RED", "AD_INTERPROVINCIAL"):
+            return f"Q:\\{rel}" if rel else "Q:\\"
+        if share in ("AD_OTAPEYA_RED", "AD_OTAPEYA"):
+            return f"O:\\{rel}" if rel else "O:\\"
 
-    # Interprovincial mirror in Q:\
-    for prefix in inter_prefixes:
+    # Local drive A:\ or Q:\AD_INTERPROVINCIAL -> Q:\
+    for prefix in [r"A:\AD_INTERPROVINCIAL_RED", r"A:\AD_INTERPROVINCIAL", r"Q:\AD_INTERPROVINCIAL"]:
         rel = _match_path_prefix(p_norm, prefix)
         if rel is not None:
             return f"Q:\\{rel}" if rel else "Q:\\"
 
-    # Otapeya mirror in O:\
-    for prefix in ota_prefixes:
+    # Local drive A:\ or O:\AD_OTAPEYA -> O:\
+    for prefix in [r"A:\AD_OTAPEYA_RED", r"A:\AD_OTAPEYA", r"O:\AD_OTAPEYA"]:
         rel = _match_path_prefix(p_norm, prefix)
         if rel is not None:
             return f"O:\\{rel}" if rel else "O:\\"
@@ -221,6 +223,83 @@ def get_mirror_path(path_str: str, server_ip: str = None) -> str:
         return p_norm
 
     return p_norm
+
+
+def get_mirror_candidate_paths(folder_str: str, allow_network_unc: bool = False) -> List[Path]:
+    r"""
+    Returns consultation candidate paths for an ORGANIZADO reparto:
+    - On the Host PC (allow_network_unc=False): STRICTLY mirror drives (Q:\ or O:\) — NEVER A:\ and NEVER IP.
+    - On Network PCs (allow_network_unc=True): mirror drives (Q:\ or O:\) first, then IP network shares
+      (\\192.168.0.99\ad_interprovincial_red\... / \\192.168.0.99\ad_otapeya_red\...) — NEVER A:\.
+    """
+    if not folder_str:
+        return []
+
+    norm = normalize_unc_path(folder_str)
+    mirror_p = get_mirror_path(norm)
+    seen = set()
+    candidates: List[Path] = []
+
+    def add_cand(p_str: Optional[str]):
+        if not p_str:
+            return
+        cleaned = normalize_unc_path(p_str)
+        key = cleaned.upper()
+        if key not in seen:
+            seen.add(key)
+            candidates.append(Path(cleaned))
+
+    rel_q = _match_path_prefix(mirror_p, "Q:")
+    rel_o = _match_path_prefix(mirror_p, "O:")
+
+    if rel_q is not None:
+        add_cand(mirror_p)
+        if rel_q and not rel_q.upper().startswith("AD_INTERPROVINCIAL"):
+            add_cand(f"Q:\\AD_INTERPROVINCIAL\\{rel_q}")
+    elif rel_o is not None:
+        add_cand(mirror_p)
+        if rel_o and not rel_o.upper().startswith("AD_OTAPEYA"):
+            add_cand(f"O:\\AD_OTAPEYA\\{rel_o}")
+    else:
+        # Non-storage path (e.g. local workspace Salida/ in dev mode) — never allow A:\
+        if _match_path_prefix(norm, "A:") is None:
+            add_cand(norm)
+
+    if allow_network_unc:
+        unc = get_network_unc_path(norm)
+        if unc and unc.startswith(r"\\"):
+            add_cand(unc)
+            unc_upper = unc.upper()
+            if r"\AD_INTERPROVINCIAL_RED" in unc_upper:
+                idx = unc_upper.find(r"\AD_INTERPROVINCIAL_RED")
+                add_cand(unc[:idx] + r"\AD_INTERPROVINCIAL" + unc[idx + len(r"\AD_INTERPROVINCIAL_RED"):])
+            elif r"\AD_OTAPEYA_RED" in unc_upper:
+                idx = unc_upper.find(r"\AD_OTAPEYA_RED")
+                add_cand(unc[:idx] + r"\AD_OTAPEYA" + unc[idx + len(r"\AD_OTAPEYA_RED"):])
+
+    return candidates
+
+
+def resolve_query_folder(folder_str: str) -> Optional[Path]:
+    r"""
+    Resolves an ORGANIZADO reparto folder for read-only consultation:
+    - Host PC (has drive A:\): ONLY checks mirror drives (Q:\ or O:\), NEVER A:\ and NEVER IP.
+    - Network PC (non-host): checks mirror drives (Q:\ or O:\) and IP network shares (\\192.168.0.99\ad_*_red),
+      NEVER A:\.
+    """
+    is_host = _has_local_a_drive()
+    for cand in get_mirror_candidate_paths(folder_str, allow_network_unc=(not is_host)):
+        try:
+            if cand.exists() and cand.is_dir():
+                return cand
+        except Exception:
+            continue
+    return None
+
+
+def resolve_mirror_query_folder(folder_str: str) -> Optional[Path]:
+    """Backwards-compatible alias for resolve_query_folder."""
+    return resolve_query_folder(folder_str)
 
 
 def get_network_unc_path(path_str: str, server_ip: str = None) -> str:
@@ -263,56 +342,83 @@ def get_network_unc_path(path_str: str, server_ip: str = None) -> str:
 
 def get_local_server_path(path_str: str, server_ip: str = None) -> str:
     r"""
-    Translates a UNC or mirror path back to the physical local drive A:\ on the local server:
-    - \\<host>\ad_interprovincial_red\... -> A:\AD_INTERPROVINCIAL\...
-    - \\<host>\ad_otapeya_red\...         -> A:\AD_OTAPEYA\...
-    - \\<host>\base_gestor_archivos\...   -> A:\BASE_GESTOR_ARCHIVOS\...
-    - Q:\...                              -> A:\AD_INTERPROVINCIAL\...
-    - O:\...                              -> A:\AD_OTAPEYA\...
+    Translates a UNC (from any host/IP) or mirror path back to the physical local drive A:\ on the local server:
+    - \\<any_host>\ad_interprovincial_red\... -> A:\AD_INTERPROVINCIAL\...
+    - \\<any_host>\ad_interprovincial\...     -> A:\AD_INTERPROVINCIAL\...
+    - \\<any_host>\ad_otapeya_red\...         -> A:\AD_OTAPEYA\...
+    - \\<any_host>\ad_otapeya\...             -> A:\AD_OTAPEYA\...
+    - \\<any_host>\base_gestor_archivos\...   -> A:\BASE_GESTOR_ARCHIVOS\...
+    - Q:\...                                  -> A:\AD_INTERPROVINCIAL\...
+    - O:\...                                  -> A:\AD_OTAPEYA\...
     """
     if not path_str:
         return path_str
     p_norm = normalize_unc_path(path_str)
-    hosts = _get_known_server_hosts(server_ip)
 
-    inter_prefixes = []
-    ota_prefixes = []
-    base_prefixes = []
-    for host in hosts:
-        inter_prefixes.extend([f"\\\\{host}\\AD_INTERPROVINCIAL_RED", f"\\\\{host}\\AD_INTERPROVINCIAL"])
-        ota_prefixes.extend([f"\\\\{host}\\AD_OTAPEYA_RED", f"\\\\{host}\\AD_OTAPEYA"])
-        base_prefixes.append(f"\\\\{host}\\BASE_GESTOR_ARCHIVOS")
-    inter_prefixes.extend([r"Q:\AD_INTERPROVINCIAL", "Q:"])
-    ota_prefixes.extend([r"O:\AD_OTAPEYA", "O:"])
+    # Match ANY UNC server host/IP pointing to our known shares
+    m_unc = re.match(r"^\\\\[^\\]+\\([^\\]+)(?:\\(.*))?$", p_norm, re.IGNORECASE)
+    if m_unc:
+        share = m_unc.group(1).upper()
+        rel = (m_unc.group(2) or "").lstrip("\\")
+        if share in ("AD_INTERPROVINCIAL_RED", "AD_INTERPROVINCIAL"):
+            return r"A:\AD_INTERPROVINCIAL" + (f"\\{rel}" if rel else "")
+        if share in ("AD_OTAPEYA_RED", "AD_OTAPEYA"):
+            return r"A:\AD_OTAPEYA" + (f"\\{rel}" if rel else "")
+        if share == "BASE_GESTOR_ARCHIVOS":
+            return r"A:\BASE_GESTOR_ARCHIVOS" + (f"\\{rel}" if rel else "")
 
-    # Interprovincial
-    for prefix in inter_prefixes:
+    # Mirror drives Q:\ and O:\
+    for prefix in [r"Q:\AD_INTERPROVINCIAL", "Q:"]:
         rel = _match_path_prefix(p_norm, prefix)
         if rel is not None:
             return r"A:\AD_INTERPROVINCIAL" + (f"\\{rel}" if rel else "")
 
-    # Otapeya
-    for prefix in ota_prefixes:
+    for prefix in [r"O:\AD_OTAPEYA", "O:"]:
         rel = _match_path_prefix(p_norm, prefix)
         if rel is not None:
             return r"A:\AD_OTAPEYA" + (f"\\{rel}" if rel else "")
 
-    # Base de datos / Revision compartida
-    for prefix in base_prefixes:
-        rel = _match_path_prefix(p_norm, prefix)
-        if rel is not None:
-            return r"A:\BASE_GESTOR_ARCHIVOS" + (f"\\{rel}" if rel else "")
-
     return p_norm
+
+
+def get_local_server_alt_paths(path_str: str) -> List[str]:
+    r"""
+    Returns alternate direct local A:\ paths (e.g. A:\AD_INTERPROVINCIAL_RED\... if the share
+    maps to a _RED folder on disk instead of A:\AD_INTERPROVINCIAL\...).
+    """
+    local_primary = get_local_server_path(path_str)
+    if not local_primary:
+        return []
+    alts: List[str] = []
+    rel_inter = _match_path_prefix(local_primary, r"A:\AD_INTERPROVINCIAL")
+    if rel_inter is not None:
+        alts.append(r"A:\AD_INTERPROVINCIAL_RED" + (f"\\{rel_inter}" if rel_inter else ""))
+    rel_ota = _match_path_prefix(local_primary, r"A:\AD_OTAPEYA")
+    if rel_ota is not None:
+        alts.append(r"A:\AD_OTAPEYA_RED" + (f"\\{rel_ota}" if rel_ota else ""))
+    return alts
+
+
+def _has_local_a_drive() -> bool:
+    try:
+        return bool(getattr(settings, "IS_LOCAL_SERVER", False)) or Path("A:/").exists()
+    except Exception:
+        return bool(getattr(settings, "IS_LOCAL_SERVER", False))
 
 
 def get_candidate_folder_paths(folder_str: str, estado: str = "ORGANIZADO") -> List[Path]:
     r"""
-    Builds an ordered, deduplicated list of candidate physical paths to check for a reparto:
-    1. Mirror path (Q:\ or O:\)
-    2. Given physical path (normalized)
-    3. Network UNC path (\\192.168.0.99\ad_*_red\...) and alternate share (\\192.168.0.99\AD_*\...)
-    4. Local server drive path (A:\...)
+    Builds an ordered, deduplicated list of candidate physical paths to check for a reparto.
+    - On the local server (with drive A:\):
+      1. Mirror path (Q:\ or O:\) when ORGANIZADO
+      2. Direct local drive path (A:\AD_INTERPROVINCIAL\..., A:\AD_OTAPEYA\..., A:\BASE_GESTOR_ARCHIVOS\...)
+         + alternate _RED local paths — ALWAYS tried BEFORE network IP paths (\\192.168.0.99\...)
+      3. Given path (normalized) & network UNC fallbacks
+    - On network terminals:
+      1. Mirror path (Q:\ or O:\) when ORGANIZADO
+      2. Given physical path (normalized)
+      3. Network UNC path (\\<host>\ad_*_red\...) and alternate share (\\<host>\AD_*\...)
+      4. Local drive path (A:\...) fallback
     """
     if not folder_str:
         return []
@@ -331,7 +437,22 @@ def get_candidate_folder_paths(folder_str: str, estado: str = "ORGANIZADO") -> L
             candidates.append(Path(cleaned))
 
     if estado == "ORGANIZADO":
-        add_cand(get_mirror_path(norm))
+        mirror_p = get_mirror_path(norm)
+        add_cand(mirror_p)
+        # Alternate mirror layout if Q:\ or O:\ contains AD_* subfolder
+        rel_q = _match_path_prefix(mirror_p, "Q:")
+        if rel_q and not rel_q.upper().startswith("AD_INTERPROVINCIAL"):
+            add_cand(f"Q:\\AD_INTERPROVINCIAL\\{rel_q}")
+        rel_o = _match_path_prefix(mirror_p, "O:")
+        if rel_o and not rel_o.upper().startswith("AD_OTAPEYA"):
+            add_cand(f"O:\\AD_OTAPEYA\\{rel_o}")
+
+    is_local_host = _has_local_a_drive()
+    if is_local_host:
+        # On the local server, try direct physical A:\ paths BEFORE any IP/UNC share
+        add_cand(get_local_server_path(norm))
+        for alt_local in get_local_server_alt_paths(norm):
+            add_cand(alt_local)
 
     add_cand(norm)
     unc = get_network_unc_path(norm)
@@ -349,17 +470,20 @@ def get_candidate_folder_paths(folder_str: str, estado: str = "ORGANIZADO") -> L
             alt = unc[:idx] + r"\AD_OTAPEYA" + unc[idx + len(r"\AD_OTAPEYA_RED"):]
             add_cand(alt)
 
-    add_cand(get_local_server_path(norm))
+    if not is_local_host:
+        add_cand(get_local_server_path(norm))
+        for alt_local in get_local_server_alt_paths(norm):
+            add_cand(alt_local)
+
     return candidates
 
 
 def resolve_accessible_folder(folder_str: str, estado: str = "ORGANIZADO") -> Optional[Path]:
     r"""
-    Finds the first physically accessible directory for a reparto across:
-    1. Mirror path (Q:\ or O:\)
-    2. Given physical path (folder_str)
-    3. Network UNC path (\\192.168.0.99\...)
-    4. Local server drive path (A:\...)
+    Finds the first physically accessible directory for a reparto, prioritizing:
+    - Mirror drive (Q:\ or O:\) for ORGANIZADO
+    - Direct local drive (A:\...) on the local server before IP/UNC paths
+    - Network UNC share (\\<host>\...) on network terminals
     """
     for cand in get_candidate_folder_paths(folder_str, estado):
         try:

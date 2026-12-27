@@ -509,10 +509,10 @@ elif active_tab == "search":
                             st.markdown(f"🚫 **Guías No Entregadas:** `{r['guias_no_entregadas'].replace(',', ', ')}`")
                         if r.get("estado") != "ANULADO":
                             ruta_espejo_disp = r.get('ruta_espejo') or r['ruta_nueva'] or r['ruta_original']
-                            st.markdown(f"**Ruta (Espejo):** `{ruta_espejo_disp}`")
+                            st.markdown(f"**Ruta Consulta (Espejo):** `{ruta_espejo_disp}`")
                             unc_disp = get_network_unc_path(ruta_espejo_disp)
                             if unc_disp and unc_disp != ruta_espejo_disp:
-                                st.caption(f"🌐 **Ruta de Red (para otras PCs):** `{unc_disp}`")
+                                st.caption(f"🌐 **Ruta de Red (otras PCs):** `{unc_disp}`")
                         
                     with col_btn:
                         st.write("")
@@ -582,7 +582,10 @@ elif active_tab == "search":
                             try:
                                 pdf_list = fetch_reparto_files(API_URL, r['id'])
                                 if not pdf_list:
-                                    st.info("No se encontraron archivos PDF en la carpeta de este reparto.")
+                                    if r.get("estado") == "ORGANIZADO":
+                                        st.info("Los documentos aún no aparecen en la unidad espejo (`Q:\\` / `O:\\`). Si se digitalizó recién, aguardá unos minutos a que sincronice el espejo.")
+                                    else:
+                                        st.info("No se encontraron archivos PDF en la carpeta de este reparto.")
                                 else:
                                     for pdf_f in pdf_list:
                                         file_url = f"{API_URL}/api/repartos/{r['id']}/files/{quote(pdf_f['name'])}"
@@ -616,6 +619,7 @@ elif active_tab == "organizados":
                 "Fecha": format_date_display(r["fecha"]),
                 "Sucursal": r["sucursal"],
                 "Nro Reparto": r["nro_reparto"],
+                "Páginas": r.get("cantidad_paginas") or 0,
                 "Operador": r.get("usuario_legajo") or "S/A",
                 "Duplicado": "⚠️ Sí" if r.get("es_duplicado") else "No",
                 "Guías Faltantes": (r.get("guias_faltantes") or "").replace(",", ", ") if r.get("guias_faltantes") else "Ninguna",
@@ -661,6 +665,7 @@ elif active_tab == "organizados":
                 "Fecha": st.column_config.TextColumn(width="medium"),
                 "Sucursal": st.column_config.TextColumn(width="small"),
                 "Nro Reparto": st.column_config.TextColumn(width="medium"),
+                "Páginas": st.column_config.NumberColumn(width="small"),
                 "Operador": st.column_config.TextColumn(width="small"),
                 "Duplicado": st.column_config.TextColumn(width="small"),
                 "Guías Faltantes": st.column_config.TextColumn(width="medium"),
@@ -712,7 +717,7 @@ elif active_tab == "organizados":
                             st.markdown(f"🚫 **Guías No Entregadas (Marcadas 'NO' en Hoja):** `{reparto_sel['guias_no_entregadas'].replace(',', ', ')}`")
                         unc_sel_disp = get_network_unc_path(ruta_sel_disp)
                         if unc_sel_disp and unc_sel_disp != ruta_sel_disp:
-                            st.caption(f"🌐 **Ruta de Red (para otras PCs):** `{unc_sel_disp}`")
+                            st.caption(f"🌐 **Ruta de Red (otras PCs):** `{unc_sel_disp}`")
                     with col_action:
                         st.write("")  # Vertical alignment
                         if st.button("📂 Abrir Carpeta", key="btn_open_organized", use_container_width=True):
@@ -743,7 +748,7 @@ elif active_tab == "organizados":
                     try:
                         pdf_list = fetch_reparto_files(API_URL, reparto_sel['id'])
                         if not pdf_list:
-                            st.info("No se encontraron archivos PDF.")
+                            st.info("Los documentos aún no aparecen en la unidad espejo (`Q:\\` / `O:\\`). Si se digitalizó recién, aguardá unos minutos a que sincronice el espejo.")
                         else:
                             for pdf_f in pdf_list:
                                 file_url = f"{API_URL}/api/repartos/{reparto_sel['id']}/files/{quote(pdf_f['name'])}"

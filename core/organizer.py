@@ -83,6 +83,7 @@ def process_incoming_folders(
     for folder in pdf_folders:
         print(f"Processing folder: {folder.name} (Path: {folder})")
         pdf_files = list(folder.glob("*.pdf"))  # scan only direct PDFs inside this folder
+        cantidad_paginas = PDFReader.count_folder_pdf_pages(folder)
         
         metadata_found = None
         hoja_pdf_path = None
@@ -239,6 +240,7 @@ def process_incoming_folders(
                     estado="ORGANIZADO",
                     usuario_id=usuario_id,
                     usuario_legajo=usuario_legajo,
+                    cantidad_paginas=cantidad_paginas,
                     guias_encontradas=guias_encontradas_str,
                     guias_faltantes=guias_faltantes_str,
                     guias_no_entregadas=guias_no_entregadas_str,
@@ -272,7 +274,8 @@ def process_incoming_folders(
                         folder_for_revision, db, results, metadata_found, original_path_str,
                         guias_encontradas_str, guias_faltantes_str, guias_sin_firma_str,
                         guias_no_entregadas_str, usuario_id, usuario_legajo,
-                        motivo_revision=f"Error al organizar / guardar en BD: {e}"
+                        motivo_revision=f"Error al organizar / guardar en BD: {e}",
+                        cantidad_paginas=cantidad_paginas
                     )
                 
         else:
@@ -290,7 +293,7 @@ def process_incoming_folders(
                 else:
                     motivo = "Metadatos incompletos"
                     
-            send_to_revision(folder, db, results, metadata_found, original_path_str, guias_encontradas_str, guias_faltantes_str, guias_sin_firma_str, guias_no_entregadas_str, usuario_id, usuario_legajo, motivo_revision=motivo)
+            send_to_revision(folder, db, results, metadata_found, original_path_str, guias_encontradas_str, guias_faltantes_str, guias_sin_firma_str, guias_no_entregadas_str, usuario_id, usuario_legajo, motivo_revision=motivo, cantidad_paginas=cantidad_paginas)
             
     # Clean up empty directories under the scanned path
     clean_empty_directories(entrada_path)
@@ -309,9 +312,12 @@ def send_to_revision(
     guias_no_entregadas: str = None,
     usuario_id: int = None,
     usuario_legajo: str = None,
-    motivo_revision: str = None
+    motivo_revision: str = None,
+    cantidad_paginas: int = None
 ):
     """Helper to move a folder to REVISION (shared when central storage is online) and log it in the database."""
+    if cantidad_paginas is None:
+        cantidad_paginas = PDFReader.count_folder_pdf_pages(folder_path)
     dest_path = settings.get_effective_revision_dir() / folder_path.name
     final_dest = None
     try:
@@ -349,6 +355,7 @@ def send_to_revision(
             estado="EN_REVISION",
             usuario_id=usuario_id,
             usuario_legajo=usuario_legajo,
+            cantidad_paginas=cantidad_paginas or 0,
             guias_encontradas=guias_encontradas,
             guias_faltantes=guias_faltantes,
             guias_sin_firma=guias_sin_firma,
@@ -464,8 +471,9 @@ def resolve_revision_folder(
     if not src_path:
         raise FileNotFoundError(f"Source folder in Revision does not exist or is not accessible from this PC: {reparto.ruta_nueva}")
         
-    # Re-evaluate guias completeness using the PDFs in src_path before we move it
+    # Re-evaluate guias completeness and page count using the PDFs in src_path before we move it
     pdf_files = list(src_path.glob("*.pdf"))
+    cantidad_paginas = PDFReader.count_folder_pdf_pages(src_path)
     hoja_pdf_path = None
     for pdf_path in pdf_files:
         meta = PDFReader.extract_metadata(pdf_path)
@@ -548,6 +556,8 @@ def resolve_revision_folder(
         reparto.guias_no_entregadas = guias_no_entregadas_str
         reparto.es_duplicado = is_marked_dup
         reparto.motivo_revision = None
+        if cantidad_paginas > 0 or not reparto.cantidad_paginas:
+            reparto.cantidad_paginas = cantidad_paginas
         
         if usuario_id:
             reparto.usuario_id = usuario_id

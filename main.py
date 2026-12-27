@@ -337,7 +337,7 @@ def anular_reparto_endpoint(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error al anular reparto: {str(e)}")
 
-@app.post("/api/repartos/{reparto_id}/open", summary="Open folder in File Explorer (or return UNC path for remote PCs)")
+@app.post("/api/repartos/{reparto_id}/open", summary="Open folder in File Explorer (Mirror Q:/O: only for ORGANIZADO)")
 def open_reparto_folder(
     reparto_id: int,
     request: Request,
@@ -350,36 +350,93 @@ def open_reparto_folder(
             raise HTTPException(status_code=404, detail="Reparto no encontrado.")
             
         path_to_open = reparto.ruta_nueva if reparto.ruta_nueva else reparto.ruta_original
-        if not path_to_open:
+        if not path_to_open and not reparto.ruta_espejo:
             raise HTTPException(status_code=400, detail="La carpeta no tiene una ruta válida asignada.")
             
         import os
+        from pathlib import Path
         from config.settings import settings
         from services.file_manager import (
             resolve_accessible_folder,
+            resolve_query_folder,
+            get_mirror_candidate_paths,
+            get_mirror_path,
             normalize_unc_path,
-            get_candidate_folder_paths,
-            get_network_unc_path
+            get_network_unc_path,
+            _has_local_a_drive
         )
 
+        if reparto.estado == "ORGANIZADO":
+            # Read-only consultations for ORGANIZADO:
+            # - Host PC: strictly mirror drives (Q:\ / O:\), NEVER A:\ and NEVER IP
+            # - Network PC (non-host): mirror drives (Q:\ / O:\) or IP network share (\\192.168.0.99\ad_*_red), NEVER A:\
+            is_host = _has_local_a_drive()
+            mirror_src = reparto.ruta_espejo or path_to_open
+            query_cands = get_mirror_candidate_paths(mirror_src, allow_network_unc=(not is_host))
+            target_dir = resolve_query_folder(mirror_src)
+            if not target_dir and path_to_open and path_to_open != mirror_src:
+                extra_cands = get_mirror_candidate_paths(path_to_open, allow_network_unc=(not is_host))
+                for c in extra_cands:
+                    if c not in query_cands:
+                        query_cands.append(c)
+                target_dir = resolve_query_folder(path_to_open)
+
+            if not target_dir:
+                mirror_disp = get_mirror_path(mirror_src)
+                tried_str = ", ".join(f"`{str(p)}`" for p in query_cands) if query_cands else f"`{mirror_disp}`"
+                mirror_drive = Path(mirror_disp).drive
+                if is_host:
+                    drive_offline = bool(mirror_drive) and not Path(f"{mirror_drive}/").exists()
+                    if drive_offline:
+                        raise HTTPException(
+                            status_code=404,
+                            detail=(
+                                f"La unidad espejo `{mirror_drive}\\` no está conectada o mapeada en esta PC. "
+                                f"Ruta de consulta esperada: `{mirror_disp}`"
+                            )
+                        )
+                    raise HTTPException(
+                        status_code=404,
+                        detail=(
+                            f"El reparto fue organizado con éxito, pero todavía no aparece en la unidad espejo (`{mirror_drive or 'Espejo'}`). "
+                            f"Si fue escaneado recién, aguardá unos minutos a que se actualice el espejo y volvé a intentar. "
+                            f"Rutas espejo probadas: {tried_str}"
+                        )
+                    )
+                raise HTTPException(
+                    status_code=404,
+                    detail=(
+                        f"El reparto fue organizado con éxito, pero la carpeta no es accesible desde esta terminal de red. "
+                        f"Rutas probadas: {tried_str}"
+                    )
+                )
+
+            effective_ip = (client_ip or (request.client.host if request.client else "") or "").strip()
+            local_ips = {"", "127.0.0.1", "::1", "localhost", settings.SERVER_IP}
+            if effective_ip not in local_ips:
+                # Non-host PC accessing via browser receives the IP network share path
+                unc_path = get_network_unc_path(str(target_dir))
+                return {
+                    "status": "remote",
+                    "unc_path": unc_path,
+                    "message": f"Estás conectado desde otra PC ({effective_ip}). Abre esta ruta de red en tu Explorador de Windows."
+                }
+
+            os.startfile(str(target_dir))
+            return {
+                "status": "success",
+                "path": str(target_dir),
+                "message": f"Carpeta abierta en el explorador: {str(target_dir)}"
+            }
+
+        # Non-ORGANIZADO (e.g. EN_REVISION): resolve revision folder
         path_to_open = normalize_unc_path(path_to_open)
         target_dir = resolve_accessible_folder(path_to_open, reparto.estado)
         if not target_dir:
-            tried = [f"`{str(p)}`" for p in get_candidate_folder_paths(path_to_open, reparto.estado)]
-            tried_str = ", ".join(tried)
-            if reparto.estado == "ORGANIZADO":
-                raise HTTPException(
-                    status_code=404, 
-                    detail=(
-                        f"El reparto fue organizado con éxito, pero la carpeta física no es accesible desde este equipo. "
-                        f"Ruta registrada: `{path_to_open}` | Rutas probadas: {tried_str}"
-                    )
-                )
-            else:
-                raise HTTPException(
-                    status_code=404, 
-                    detail=f"La carpeta no existe físicamente en el sistema: `{path_to_open}`"
-                )
+            raise HTTPException(
+                status_code=404, 
+                detail=f"La carpeta de revisión no existe físicamente en el sistema: `{path_to_open}`"
+            )
 
         effective_ip = (client_ip or (request.client.host if request.client else "") or "").strip()
         local_ips = {"", "127.0.0.1", "::1", "localhost", settings.SERVER_IP}
@@ -391,7 +448,6 @@ def open_reparto_folder(
                 "message": f"Estás conectado desde otra PC ({effective_ip}). Abre esta ruta de red en tu Explorador de Windows."
             }
             
-        # Open folder in Windows File Explorer on local host
         os.startfile(str(target_dir))
         return {
             "status": "success",
@@ -403,16 +459,24 @@ def open_reparto_folder(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"No se pudo abrir la carpeta: {str(e)}")
 
-@app.get("/api/repartos/{reparto_id}/files", summary="List PDF files in reparto folder")
+@app.get("/api/repartos/{reparto_id}/files", summary="List PDF files in reparto folder (Mirror Q:/O: only for ORGANIZADO)")
 def list_reparto_files(reparto_id: int, db: Session = Depends(get_db)):
-    from services.file_manager import resolve_accessible_folder
+    from services.file_manager import resolve_accessible_folder, resolve_mirror_query_folder
     reparto = db.query(Reparto).filter(Reparto.id == reparto_id).first()
     if not reparto:
         raise HTTPException(status_code=404, detail="Reparto no encontrado.")
     folder_str = reparto.ruta_nueva if reparto.ruta_nueva else reparto.ruta_original
-    if not folder_str:
+    if not folder_str and not reparto.ruta_espejo:
         return []
-    target_dir = resolve_accessible_folder(folder_str, reparto.estado)
+
+    if reparto.estado == "ORGANIZADO":
+        mirror_src = reparto.ruta_espejo or folder_str
+        target_dir = resolve_mirror_query_folder(mirror_src)
+        if not target_dir and folder_str and folder_str != mirror_src:
+            target_dir = resolve_mirror_query_folder(folder_str)
+    else:
+        target_dir = resolve_accessible_folder(folder_str, reparto.estado)
+
     if not target_dir:
         return []
     
@@ -426,24 +490,35 @@ def list_reparto_files(reparto_id: int, db: Session = Depends(get_db)):
     files.sort(key=lambda x: (not x["is_hoja"], x["name"]))
     return files
 
-@app.get("/api/repartos/{reparto_id}/files/{filename}", summary="Download / View PDF file directly")
+@app.get("/api/repartos/{reparto_id}/files/{filename}", summary="Download / View PDF file directly (Mirror Q:/O: only for ORGANIZADO)")
 def get_reparto_file(reparto_id: int, filename: str, db: Session = Depends(get_db)):
     from fastapi.responses import FileResponse
-    from services.file_manager import resolve_accessible_folder
+    from services.file_manager import resolve_accessible_folder, resolve_mirror_query_folder
     reparto = db.query(Reparto).filter(Reparto.id == reparto_id).first()
     if not reparto:
         raise HTTPException(status_code=404, detail="Reparto no encontrado.")
     folder_str = reparto.ruta_nueva if reparto.ruta_nueva else reparto.ruta_original
-    if not folder_str:
+    if not folder_str and not reparto.ruta_espejo:
         raise HTTPException(status_code=404, detail="Ruta no disponible.")
-    target_dir = resolve_accessible_folder(folder_str, reparto.estado)
+
+    if reparto.estado == "ORGANIZADO":
+        mirror_src = reparto.ruta_espejo or folder_str
+        target_dir = resolve_mirror_query_folder(mirror_src)
+        if not target_dir and folder_str and folder_str != mirror_src:
+            target_dir = resolve_mirror_query_folder(folder_str)
+    else:
+        target_dir = resolve_accessible_folder(folder_str, reparto.estado)
+
     if not target_dir:
-        raise HTTPException(status_code=404, detail="Ruta no accesible desde este equipo.")
+        raise HTTPException(
+            status_code=404,
+            detail="El archivo todavía no está disponible en la unidad espejo (Q:\\ / O:\\)."
+        )
     file_path = target_dir / filename
     if not file_path.exists() or not file_path.is_file():
         raise HTTPException(
             status_code=404, 
-            detail=f"El archivo '{filename}' no se encuentra en el directorio accesible ({target_dir})."
+            detail=f"El archivo '{filename}' no se encuentra en el directorio espejo ({target_dir})."
         )
     
     return FileResponse(
@@ -479,6 +554,11 @@ def get_metrics_endpoint(
 ):
     from services.metrics_service import get_metrics_summary
     return get_metrics_summary(db=db, desde=desde, hasta=hasta)
+
+@app.post("/api/metrics/backfill-pages", summary="Count and backfill PDF pages for historical repartos without page count")
+def backfill_pages_endpoint(db: Session = Depends(get_db)):
+    from services.metrics_service import backfill_repartos_page_counts
+    return backfill_repartos_page_counts(db=db)
 
 @app.get("/api/metrics/pdf", summary="Generate and download executive PDF metrics report")
 def download_metrics_pdf(

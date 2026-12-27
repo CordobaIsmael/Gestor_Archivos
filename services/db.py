@@ -178,6 +178,18 @@ def init_db():
             print("Added motivo_anulacion column to repartos (migration).")
     except Exception:
         pass
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE repartos ADD COLUMN resolucion_guias_sin_firma VARCHAR(4000)"))
+            print("Added resolucion_guias_sin_firma column to repartos (migration).")
+    except Exception:
+        pass
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE repartos ADD COLUMN cantidad_paginas INTEGER DEFAULT 0"))
+            print("Added cantidad_paginas column to repartos (migration).")
+    except Exception:
+        pass
 
     # Performance indexes for frequent queries (metrics, duplicates, faltantes, operator stats)
     index_ddls = [

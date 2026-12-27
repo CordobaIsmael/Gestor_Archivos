@@ -1226,12 +1226,15 @@ def render_metrics_tab(current_user: dict, api_url: str):
         hoy_p = my_op_stats.get("hoy_procesados", 0)
         hoy_org = my_op_stats.get("hoy_organizados", 0)
         hoy_rev = my_op_stats.get("hoy_en_revision", 0)
+        hoy_pags_u = my_op_stats.get("hoy_paginas", 0)
         sem_p = my_op_stats.get("semana_procesados", 0)
         sem_org = my_op_stats.get("semana_organizados", 0)
         sem_rev = my_op_stats.get("semana_en_revision", 0)
+        sem_pags_u = my_op_stats.get("semana_paginas", 0)
         tot_p = my_op_stats.get("total_procesados", 0)
         tot_org = my_op_stats.get("organizados", 0)
         tot_rev = my_op_stats.get("en_revision", 0)
+        tot_pags_u = my_op_stats.get("total_paginas", 0)
         tasa_op = my_op_stats.get("tasa_ocr_exito", 100.0)
         part_pct = my_op_stats.get("porcentaje_participacion", 0.0)
 
@@ -1240,7 +1243,7 @@ def render_metrics_tab(current_user: dict, api_url: str):
             c_header1, c_header2 = st.columns([3, 1.2])
             with c_header1:
                 st.markdown(f"#### 👤 Mi Rendimiento Individual — {user_name} (`Legajo {user_legajo}`)")
-                st.caption("Resumen personal de tus repartos procesados en el día de hoy y acumulados en la semana en curso.")
+                st.caption("Resumen personal de tus repartos y páginas escaneadas en el día de hoy y acumulados en la semana en curso.")
             with c_header2:
                 st.markdown(
                     f"<div style='text-align: right; padding-top: 5px;'>"
@@ -1260,7 +1263,7 @@ def render_metrics_tab(current_user: dict, api_url: str):
                     """, 
                     unsafe_allow_html=True
                 )
-                st.caption(f"✓ **{hoy_org}** org. &nbsp;|&nbsp; ⚠️ **{hoy_rev}** rev.")
+                st.caption(f"📄 **{hoy_pags_u:,}** págs. &nbsp;|&nbsp; ✓ **{hoy_org}** org. &nbsp;|&nbsp; ⚠️ **{hoy_rev}** rev.")
             with col_u2:
                 st.markdown(
                     f"""
@@ -1271,7 +1274,7 @@ def render_metrics_tab(current_user: dict, api_url: str):
                     """, 
                     unsafe_allow_html=True
                 )
-                st.caption(f"✓ **{sem_org}** org. &nbsp;|&nbsp; ⚠️ **{sem_rev}** rev.")
+                st.caption(f"📄 **{sem_pags_u:,}** págs. &nbsp;|&nbsp; ✓ **{sem_org}** org. &nbsp;|&nbsp; ⚠️ **{sem_rev}** rev.")
             with col_u3:
                 st.markdown(
                     f"""
@@ -1282,7 +1285,7 @@ def render_metrics_tab(current_user: dict, api_url: str):
                     """, 
                     unsafe_allow_html=True
                 )
-                st.caption(f"✓ **{tot_org}** org. &nbsp;|&nbsp; ⚠️ **{tot_rev}** rev.")
+                st.caption(f"📄 **{tot_pags_u:,}** págs. &nbsp;|&nbsp; ✓ **{tot_org}** org. &nbsp;|&nbsp; ⚠️ **{tot_rev}** rev.")
             with col_u4:
                 eff_color = "#10b981" if tasa_op >= 90 else ("#f59e0b" if tasa_op >= 75 else "#ef4444")
                 st.markdown(
@@ -1296,23 +1299,56 @@ def render_metrics_tab(current_user: dict, api_url: str):
                 )
                 st.caption(f"🌟 **{part_pct}%** del total del equipo")
 
+            my_daily = [
+                row for row in m_data.get("paginas_por_persona_dia", [])
+                if str(row.get("legajo")) == user_legajo
+            ]
+            if my_daily:
+                with st.expander("📅 Ver mi detalle diario (Repartos y Páginas por Día)", expanded=False):
+                    df_my_d = pd.DataFrame(my_daily)
+                    df_my_d["Prom. Págs/Rep."] = df_my_d.apply(
+                        lambda r: round(r["paginas"] / r["repartos"], 1) if r["repartos"] > 0 else 0.0, axis=1
+                    )
+                    df_my_d = df_my_d.rename(columns={
+                        "fecha": "Fecha",
+                        "repartos": "Repartos",
+                        "paginas": "Páginas Escaneadas",
+                        "organizados": "Organizados",
+                        "en_revision": "En Revisión"
+                    })
+                    st.dataframe(
+                        df_my_d[["Fecha", "Repartos", "Páginas Escaneadas", "Prom. Págs/Rep.", "Organizados", "En Revisión"]],
+                        use_container_width=True,
+                        hide_index=True
+                    )
+
     st.markdown("---")
 
     # ---------------- PUNTO 1: PRODUCCIÓN Y RENDIMIENTO OPERATIVO ----------------
     st.markdown("#### 1. ⚙️ Indicadores de Rendimiento de Producción (OCR & Digitalización)")
     
-    col1, col2, col3, col4 = st.columns(4)
+    col1, col2, col3, col4, col5 = st.columns(5)
     with col1:
         st.markdown(
             f"""
             <div class="stat-card primary">
-                <div class="stat-value" style="color: #3b82f6;">{m_data.get('total_procesados', 0)}</div>
-                <div class="stat-label">Total Digitalizados</div>
+                <div class="stat-value" style="color: #3b82f6;">{m_data.get('total_procesados', 0):,}</div>
+                <div class="stat-label">Total Repartos</div>
             </div>
             """, 
             unsafe_allow_html=True
         )
     with col2:
+        st.markdown(
+            f"""
+            <div class="stat-card purple">
+                <div class="stat-value" style="color: #a855f7;">{m_data.get('total_paginas', 0):,}</div>
+                <div class="stat-label">Total Páginas</div>
+            </div>
+            """, 
+            unsafe_allow_html=True
+        )
+    with col3:
         eff = m_data.get('tasa_ocr_exito', 100.0)
         eff_color = "#10b981" if eff >= 90 else ("#f59e0b" if eff >= 75 else "#ef4444")
         st.markdown(
@@ -1324,23 +1360,23 @@ def render_metrics_tab(current_user: dict, api_url: str):
             """, 
             unsafe_allow_html=True
         )
-    with col3:
+    with col4:
         st.markdown(
             f"""
             <div class="stat-card info">
-                <div class="stat-value" style="color: #06b6d4;">{m_data.get('hoy_procesados', 0)}</div>
-                <div class="stat-label">Digitalizados Hoy</div>
+                <div class="stat-value" style="color: #06b6d4;">{m_data.get('hoy_procesados', 0):,}</div>
+                <div class="stat-label">Repartos Hoy ({m_data.get('hoy_paginas', 0):,} págs.)</div>
             </div>
             """, 
             unsafe_allow_html=True
         )
-    with col4:
+    with col5:
         rev_count = m_data.get('en_revision', 0)
         rev_color = "#10b981" if rev_count == 0 else "#f59e0b"
         st.markdown(
             f"""
             <div class="stat-card revision">
-                <div class="stat-value" style="color: {rev_color};">{rev_count}</div>
+                <div class="stat-value" style="color: {rev_color};">{rev_count:,}</div>
                 <div class="stat-label">Requieren Revisión</div>
             </div>
             """, 
@@ -1351,27 +1387,41 @@ def render_metrics_tab(current_user: dict, api_url: str):
     st.markdown("<br>", unsafe_allow_html=True)
     c_sub1, c_sub2, c_sub3, c_sub4 = st.columns(4)
     with c_sub1:
-        st.caption(f"📅 **Esta semana:** {m_data.get('semana_procesados', 0)} repartos")
+        st.caption(f"📅 **Esta semana:** {m_data.get('semana_procesados', 0):,} rep. • 📄 **{m_data.get('semana_paginas', 0):,}** págs.")
     with c_sub2:
-        st.caption(f"🗓️ **Este mes:** {m_data.get('mes_procesados', 0)} repartos")
+        st.caption(f"🗓️ **Este mes:** {m_data.get('mes_procesados', 0):,} rep. • 📄 **{m_data.get('mes_paginas', 0):,}** págs.")
     with c_sub3:
-        st.caption(f"⚡ **Promedio diario:** {m_data.get('promedio_diario', 0)} rep/día")
+        st.caption(f"⚡ **Promedio diario:** {m_data.get('promedio_diario', 0)} rep/día • 📄 **{m_data.get('promedio_paginas_diario', 0)}** págs/día")
     with c_sub4:
         st.caption(f"📆 **Días activos registrados:** {m_data.get('dias_activos', 0)} días")
 
     # Daily evolution chart
     st.markdown("<br>", unsafe_allow_html=True)
     with st.container(border=True):
-        st.markdown("##### 📈 Evolución Cronológica de Digitalización")
+        c_ev_t, c_ev_m = st.columns([2.5, 1.5])
+        with c_ev_t:
+            st.markdown("##### 📈 Evolución Cronológica de Digitalización")
+        with c_ev_m:
+            evol_metric_mode = st.radio(
+                "Métrica:",
+                options=["Repartos por Día", "Páginas por Día"],
+                horizontal=True,
+                label_visibility="collapsed",
+                key="metrics_evol_mode"
+            )
         evol_data = m_data.get("evolucion_diaria", [])
         if evol_data:
             df_evol = pd.DataFrame(evol_data)
-            df_evol = df_evol.rename(columns={
-                "organizados": "Organizados con Éxito",
-                "revision": "Enviados a Revisión"
-            })
-            df_chart = df_evol.set_index("fecha")[["Organizados con Éxito", "Enviados a Revisión"]]
-            st.bar_chart(df_chart, color=["#10b981", "#f59e0b"], use_container_width=True)
+            if evol_metric_mode == "Páginas por Día":
+                df_chart_p = df_evol.set_index("fecha")[["paginas"]].rename(columns={"paginas": "Páginas Escaneadas"})
+                st.bar_chart(df_chart_p, color="#a855f7", use_container_width=True)
+            else:
+                df_evol = df_evol.rename(columns={
+                    "organizados": "Organizados con Éxito",
+                    "revision": "Enviados a Revisión"
+                })
+                df_chart = df_evol.set_index("fecha")[["Organizados con Éxito", "Enviados a Revisión"]]
+                st.bar_chart(df_chart, color=["#10b981", "#f59e0b"], use_container_width=True)
         else:
             st.info("No hay datos de evolución para el período seleccionado.")
 
@@ -1398,8 +1448,36 @@ def render_metrics_tab(current_user: dict, api_url: str):
     # ---------------- PUNTO 2: PRODUCTIVIDAD POR OPERADOR (ADMIN ONLY) ----------------
     if is_admin:
         st.markdown("---")
-        st.markdown("#### 2. 👤 Rendimiento y Productividad por Operador")
-        st.markdown("Monitorea el caudal de trabajo procesado por cada miembro del equipo y su porcentaje de aporte a la digitalización.")
+        st.markdown("#### 2. 👤 Rendimiento y Productividad por Operador (Repartos y Páginas)")
+        st.markdown("Monitorea el caudal de repartos y **páginas escaneadas** por cada miembro del equipo, tanto acumulado como **por día**.")
+
+        # Offer one-click backfill if historical repartos still have 0 pages counted
+        sin_pags_cnt = m_data.get("repartos_sin_paginas", 0)
+        if sin_pags_cnt > 0:
+            c_bf1, c_bf2 = st.columns([3, 1.5])
+            with c_bf1:
+                st.info(
+                    f"ℹ️ Hay **{sin_pags_cnt:,}** reparto(s) en este período sin conteo de páginas registrado "
+                    f"(escaneados antes de habilitar esta función). Podés calcular sus páginas automáticamente desde disco."
+                )
+            with c_bf2:
+                st.markdown("<div style='height: 6px;'></div>", unsafe_allow_html=True)
+                if st.button("🔄 Calcular Páginas Históricas", key="btn_backfill_pages", use_container_width=True):
+                    with st.spinner("Contando páginas PDF de repartos históricos en disco..."):
+                        try:
+                            r_bf = get_http_session().post(f"{api_url}/api/metrics/backfill-pages", timeout=(5, 180))
+                            if r_bf.status_code == 200:
+                                bf_res = r_bf.json()
+                                invalidate_data_cache()
+                                st.toast(
+                                    f"✅ Actualizados {bf_res.get('actualizados', 0)} repartos "
+                                    f"({bf_res.get('paginas_sumadas', 0):,} páginas contabilizadas)."
+                                )
+                                st.rerun()
+                            else:
+                                st.error(extract_api_error(r_bf, "No se pudo recalcular páginas."))
+                        except Exception as ex_bf:
+                            st.error(f"Error de conexión: {ex_bf}")
 
         operadores = m_data.get("operadores", [])
         if not operadores:
@@ -1411,10 +1489,21 @@ def render_metrics_tab(current_user: dict, api_url: str):
             with c_op_chart:
                 with st.container(border=True):
                     st.markdown("##### 🏆 Caudal por Operador")
+                    op_chart_mode = st.radio(
+                        "Ver gráfico por:",
+                        options=["Páginas Escaneadas", "Repartos Digitalizados"],
+                        horizontal=True,
+                        label_visibility="collapsed",
+                        key="op_chart_metric_mode"
+                    )
                     df_ops = pd.DataFrame(operadores)
                     df_ops["Operador"] = df_ops["nombre"] + " (" + df_ops["legajo"] + ")"
-                    df_ops_chart = df_ops.set_index("Operador")[["total_procesados"]].rename(columns={"total_procesados": "Repartos Digitalizados"})
-                    st.bar_chart(df_ops_chart, color="#6366f1", use_container_width=True)
+                    if op_chart_mode == "Páginas Escaneadas":
+                        df_ops_chart = df_ops.set_index("Operador")[["total_paginas"]].rename(columns={"total_paginas": "Páginas Escaneadas"})
+                        st.bar_chart(df_ops_chart, color="#a855f7", use_container_width=True)
+                    else:
+                        df_ops_chart = df_ops.set_index("Operador")[["total_procesados"]].rename(columns={"total_procesados": "Repartos Digitalizados"})
+                        st.bar_chart(df_ops_chart, color="#6366f1", use_container_width=True)
 
             # Table
             with c_op_table:
@@ -1423,19 +1512,123 @@ def render_metrics_tab(current_user: dict, api_url: str):
                     
                     for idx, op in enumerate(operadores):
                         medal = "🥇 " if idx == 0 and op['total_procesados'] > 0 else ("🥈 " if idx == 1 and op['total_procesados'] > 0 else "👤 ")
-                        c_l1, c_l2, c_l3 = st.columns([2.5, 2.3, 1.6])
+                        c_l1, c_l2, c_l3 = st.columns([2.4, 2.5, 1.5])
                         with c_l1:
                             st.markdown(f"**{medal}{op['nombre']}** (`Legajo {op['legajo']}`)")
-                            st.caption(f"Rol: `{op['rol']}` &nbsp;|&nbsp; 📁 Total: **{op['total_procesados']}**")
+                            st.caption(
+                                f"Rol: `{op['rol']}` &nbsp;|&nbsp; 📁 **{op['total_procesados']:,}** rep. "
+                                f"&nbsp;|&nbsp; 📄 **{op.get('total_paginas', 0):,}** págs."
+                            )
                         with c_l2:
-                            st.markdown(f"📅 **Hoy:** **{op.get('hoy_procesados', 0)}** (✓{op.get('hoy_organizados', 0)}|⚠️{op.get('hoy_en_revision', 0)})")
-                            st.caption(f"🗓️ **Semana:** **{op.get('semana_procesados', 0)}** (✓{op.get('semana_organizados', 0)}|⚠️{op.get('semana_en_revision', 0)})")
+                            st.markdown(
+                                f"📅 **Hoy:** **{op.get('hoy_procesados', 0):,}** rep. "
+                                f"• 📄 **{op.get('hoy_paginas', 0):,}** págs. "
+                                f"(✓{op.get('hoy_organizados', 0)}|⚠️{op.get('hoy_en_revision', 0)})"
+                            )
+                            st.caption(
+                                f"🗓️ **Semana:** **{op.get('semana_procesados', 0):,}** rep. "
+                                f"• 📄 **{op.get('semana_paginas', 0):,}** págs."
+                            )
                         with c_l3:
                             pct = op.get('porcentaje_participacion', 0.0)
-                            st.markdown(f"**{pct}%** del total")
+                            pct_pags = op.get('porcentaje_paginas', 0.0)
+                            st.markdown(f"**{pct}%** rep. / **{pct_pags}%** págs.")
                             st.progress(min(pct / 100.0, 1.0))
                         if idx < len(operadores) - 1:
                             st.markdown("<hr style='margin: 6px 0; border: 0.5px solid #334155;'>", unsafe_allow_html=True)
+
+        # ---------------- DESGLOSE: PÁGINAS ESCANEADAS POR PERSONA Y POR DÍA ----------------
+        st.markdown("<br>", unsafe_allow_html=True)
+        with st.container(border=True):
+            st.markdown("##### 📄 Páginas y Repartos Escaneados por Persona y por Día")
+            st.caption("Control diario de productividad individual: cuántas páginas y cuántos repartos escaneó cada persona cada día.")
+
+            person_day_list = m_data.get("paginas_por_persona_dia", [])
+            if not person_day_list:
+                st.info("No hay registros diarios por persona en el período seleccionado.")
+            else:
+                df_pd_all = pd.DataFrame(person_day_list)
+                df_pd_all["Operador"] = df_pd_all["nombre"] + " (" + df_pd_all["legajo"].astype(str) + ")"
+                df_pd_all["Prom. Págs/Rep."] = df_pd_all.apply(
+                    lambda r: round(r["paginas"] / r["repartos"], 1) if r["repartos"] > 0 else 0.0,
+                    axis=1
+                )
+
+                op_filter_opts = ["Todos los operadores"] + sorted(df_pd_all["Operador"].unique().tolist())
+                c_pd_f, c_pd_exp = st.columns([2.5, 1.5])
+                with c_pd_f:
+                    selected_op_filter = st.selectbox(
+                        "Filtrar por persona:",
+                        options=op_filter_opts,
+                        index=0,
+                        key="filter_pages_person_day"
+                    )
+
+                df_pd_view = (
+                    df_pd_all if selected_op_filter == "Todos los operadores"
+                    else df_pd_all[df_pd_all["Operador"] == selected_op_filter]
+                ).copy()
+
+                df_pd_detail = df_pd_view.rename(columns={
+                    "fecha": "Fecha",
+                    "legajo": "Legajo",
+                    "nombre": "Nombre",
+                    "repartos": "Repartos",
+                    "paginas": "Páginas Escaneadas",
+                    "organizados": "Organizados",
+                    "en_revision": "En Revisión"
+                })[["Fecha", "Legajo", "Nombre", "Repartos", "Páginas Escaneadas", "Prom. Págs/Rep.", "Organizados", "En Revisión"]]
+
+                df_pivot_pags = df_pd_view.pivot_table(
+                    index="fecha",
+                    columns="Operador",
+                    values="paginas",
+                    aggfunc="sum",
+                    fill_value=0
+                ).sort_index(ascending=False)
+                df_pivot_pags["Total Día"] = df_pivot_pags.sum(axis=1)
+                df_pivot_pags.index.name = "Fecha"
+
+                def _build_person_day_excel(detail_df: pd.DataFrame, pivot_df: pd.DataFrame) -> bytes:
+                    import io
+                    buf = io.BytesIO()
+                    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+                        detail_df.to_excel(writer, index=False, sheet_name="Detalle_Persona_Dia")
+                        pivot_df.reset_index().to_excel(writer, index=False, sheet_name="Matriz_Paginas_Dia")
+                    return buf.getvalue()
+
+                with c_pd_exp:
+                    st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+                    st.download_button(
+                        label="📥 Exportar Excel (Persona × Día)",
+                        data=lambda: _build_person_day_excel(df_pd_detail, df_pivot_pags),
+                        file_name=f"paginas_por_persona_dia_{today.strftime('%Y%m%d')}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        on_click="ignore",
+                        use_container_width=True
+                    )
+
+                pd_tab_det, pd_tab_mat, pd_tab_graf = st.tabs([
+                    "📋 Detalle Diario por Persona",
+                    "🗓️ Matriz Día × Persona (Páginas)",
+                    "📊 Gráfico Páginas por Persona y Día"
+                ])
+
+                with pd_tab_det:
+                    st.dataframe(df_pd_detail, use_container_width=True, hide_index=True, height=340)
+
+                with pd_tab_mat:
+                    st.dataframe(df_pivot_pags, use_container_width=True, height=340)
+
+                with pd_tab_graf:
+                    df_chart_pd = df_pd_view.pivot_table(
+                        index="fecha",
+                        columns="Operador",
+                        values="paginas",
+                        aggfunc="sum",
+                        fill_value=0
+                    ).sort_index(ascending=True)
+                    st.bar_chart(df_chart_pd, use_container_width=True)
 
     # ---------------- AUDITORÍA DE REPARTOS FALTANTES ----------------
     st.markdown("---")
